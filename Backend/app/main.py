@@ -9,6 +9,7 @@ from app.config import settings
 from app.core.exceptions import TwiggyError
 from app.db.mongo import close_db, connect_db, ensure_indexes, get_db
 from app.routers.auth import router as auth_router
+from app.routers.cart import router as cart_router
 from app.routers.restaurants import router as restaurants_router
 
 @asynccontextmanager
@@ -55,6 +56,7 @@ async def twiggy_error_handler(
 
 app.include_router(auth_router)
 app.include_router(restaurants_router)
+app.include_router(cart_router)
 
 
 @app.get("/health")
