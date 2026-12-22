@@ -1,12 +1,14 @@
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, status
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.config import settings
+from app.core.exceptions import TwiggyError
 from app.db.mongo import close_db, connect_db, ensure_indexes, get_db
-
-import uvicorn
+from app.routers.auth import router as auth_router
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -33,6 +35,24 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(TwiggyError)
+async def twiggy_error_handler(
+    request: Request, exc: TwiggyError
+) -> JSONResponse:
+    """Serialize domain TwiggyError exceptions into structured JSON responses."""
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "error_code": exc.error_code,
+            "message": exc.message,
+            "details": exc.details,
+        },
+    )
+
+
+app.include_router(auth_router)
 
 
 @app.get("/health")
