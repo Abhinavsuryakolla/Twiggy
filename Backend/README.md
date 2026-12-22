@@ -14,6 +14,7 @@ FastAPI + Pydantic v2 + PyMongo native async (`AsyncMongoClient`) backend for th
 | **Validation & Config** | Pydantic v2 + `pydantic-settings` | Fast v2 validation, strict `Literal` / alias handling, and typed `.env` loading |
 | **JWT Auth** | `PyJWT` | Lightweight, actively maintained HS256 JWT encode/decode (`sub` + UTC `exp`) |
 | **Password Hashing** | `bcrypt` (directly) | Direct `bcrypt.hashpw` / `bcrypt.checkpw` avoids `passlib` compatibility issues on Python 3.12+ and newer `bcrypt` releases |
+| **Geo & ETA Math** | Pure Python `math` (Haversine + deterministic travel model) | Zero external dependency overhead; deterministic `ceil((km / 20) * 60) + 5` travel estimate keeps eval/ETA tests reproducible |
 | **Env Loading** | `python-dotenv` | Loads `Backend/.env` reliably when running standalone CLI scripts (`python -m scripts.seed`) |
 
 ---
@@ -34,7 +35,8 @@ Backend/
 │   ├── core/
 │   │   ├── __init__.py
 │   │   ├── exceptions.py   # TwiggyError hierarchy mapped to structured JSON errors
-│   │   ├── geo.py          # City-center (lat, lng) lookup for the 6 dataset cities
+│   │   ├── geo.py          # City coords, haversine_km(), travel & ETA estimation
+│   │   ├── guardrails.py   # Canonical allergen/diet normalization & evaluate_dish_safety()
 │   │   └── security.py     # bcrypt hashing/verification + PyJWT HS256 token helpers
 │   ├── db/
 │   │   ├── __init__.py
@@ -42,14 +44,16 @@ Backend/
 │   ├── routers/
 │   │   ├── __init__.py
 │   │   ├── auth.py         # /api/auth/signup, /api/auth/login, /api/profile, /api/eval/token
-│   │   └── deps.py         # Bearer JWT auth dependency (get_current_user)
+│   │   ├── deps.py         # Bearer JWT auth dependency (get_current_user)
+│   │   └── restaurants.py  # GET /api/restaurants & GET /api/restaurants/{id}/menu
 │   ├── schemas/
 │   │   ├── __init__.py
 │   │   ├── auth.py         # Auth/profile request & response models + diet/email validators
-│   │   └── catalog.py      # RestaurantDoc, DishDoc, and shared normalize_allergens()
+│   │   └── catalog.py      # DB docs (RestaurantDoc, DishDoc) & search/menu response schemas
 │   └── services/
 │       ├── __init__.py
-│       └── auth_service.py # Pure async business logic reusable by REST and future /mcp
+│       ├── auth_service.py    # Auth & profile business logic (REST + future /mcp)
+│       └── catalog_service.py # Restaurant search, ETA, safety & menu logic (REST + future /mcp)
 ├── data/
 │   └── twiggy_genie_v1/    # Source dataset (120 restaurants, 3,000 dishes, 40 intents)
 └── scripts/
@@ -62,58 +66,53 @@ Backend/
 ## Flow of File Executions
 
 ### 1. Application Startup Flow (`uvicorn app.main:app` or `python -m app.main`)
-1. **`app/main.py`** imports `settings` from **`app/config.py`** (which loads `.env` into `Settings`), creates the `FastAPI` instance with `lifespan`, registers `CORSMiddleware`, registers the global `TwiggyError` exception handler from **`app/core/exceptions.py`**, and mounts `auth_router` from **`app/routers/auth.py`**.
-2. On startup, `lifespan()` calls **`app/db/mongo.py` → `connect_db()`** to open the single shared `AsyncMongoClient`, runs `await db.command("ping")`, and calls **`ensure_indexes(db)`** to create all 5 indexes idempotently (`restaurants`, `dishes`, `users`, `order_confirmations`, `orders`).
-3. On shutdown, `lifespan()` calls **`close_db()`** to close `AsyncMongoClient` cleanly.
+1. **`app/main.py`** imports `settings` from **`app/config.py`** (loading `.env`), initializes `FastAPI` with `lifespan`, adds `CORSMiddleware`, registers the `TwiggyError` exception handler from **`app/core/exceptions.py`**, and mounts `auth_router` (**`app/routers/auth.py`**) and `restaurants_router` (**`app/routers/restaurants.py`**).
+2. `lifespan()` calls **`app/db/mongo.py` → `connect_db()`** to open the shared `AsyncMongoClient`, runs `await db.command("ping")`, and runs **`ensure_indexes(db)`** for all 5 collections (`restaurants`, `dishes`, `users`, `order_confirmations`, `orders`).
+3. On shutdown, `lifespan()` calls **`close_db()`**.
 
 ### 2. Seeding Flow (`python -m scripts.seed`)
-1. **`scripts/seed.py`** loads `Backend/.env` via `python-dotenv`, resolves `restaurants.json` and `dishes.json` from `data/` or `data/twiggy_genie_v1/`.
-2. Validates every restaurant (`R001`–`R120`) with `RestaurantDoc` and every dish (`D0001`–`D3000`) with `DishDoc` in **`app/schemas/catalog.py`**, preserving string `_id` values and normalizing allergens.
-3. Calls **`connect_db()`**, executes idempotent `ReplaceOne({"_id": doc["_id"]}, doc, upsert=True)` via `bulk_write`, runs **`ensure_indexes(db)`**, prints summary counts + distinct allergens, and closes the client via **`close_db()`**.
+1. **`scripts/seed.py`** loads `Backend/.env` and resolves `restaurants.json` and `dishes.json` from `data/` or `data/twiggy_genie_v1/`.
+2. Validates every record (`R001`–`R120`, `D0001`–`D3000`) via `RestaurantDoc` and `DishDoc` in **`app/schemas/catalog.py`**, normalizing allergens through **`app/core/guardrails.py` → `normalize_allergen_list()`**.
+3. Runs idempotent `ReplaceOne({"_id": doc["_id"]}, doc, upsert=True)` via `bulk_write`, calls **`ensure_indexes(db)`**, and prints summary counts and distinct allergens.
 
 ### 3. Auth & Eval Token Flow (`POST /api/auth/*`, `POST /api/eval/token`)
-1. HTTP request enters **`app/routers/auth.py`**, which validates the JSON body using Pydantic models in **`app/schemas/auth.py`** (normalizing `email`, `diet`, and `allergens` via `normalize_allergens()` from **`app/schemas/catalog.py`**).
-2. Route handler stays thin: it injects `db = Depends(get_db)` from **`app/db/mongo.py`** and delegates to **`app/services/auth_service.py`**.
-3. **`auth_service.py`**:
-   - Resolves missing `(lat, lng)` from **`app/core/geo.py` → `get_city_coords(city)`**.
-   - Hashes/verifies passwords and signs JWTs using **`app/core/security.py`**.
-   - Inserts/reads documents in `db["users"]` with string `_id = f"U_{uuid4().hex[:12]}"`. (For eval users, `email` is omitted from the document so MongoDB's unique sparse index on `email` never collides.)
-   - Raises domain exceptions from **`app/core/exceptions.py`** (e.g., `ConflictError` 409, `UnauthorizedError` 401), which `twiggy_error_handler` in **`app/main.py`** converts into `{"error_code", "message", "details"}`.
+1. **`app/routers/auth.py`** validates request bodies via **`app/schemas/auth.py`** (normalizing `email`, `diet`, and `allergens`).
+2. Delegates to **`app/services/auth_service.py`**, which resolves default coords via **`app/core/geo.py`**, hashes/verifies passwords and signs HS256 JWTs via **`app/core/security.py`**, and stores users in `db["users"]` (`_id = U_<hex>`).
+3. Eval users omit the `email` key completely so MongoDB's unique sparse index on `email` never collides.
 
-### 4. Authenticated Request Flow (`GET /api/profile`, `PATCH /api/profile`)
-1. Client sends `Authorization: Bearer <token>`.
-2. **`app/routers/deps.py` → `get_current_user`** extracts the Bearer token (`HTTPBearer(auto_error=False)`), calls **`app/core/security.py` → `decode_access_token(token)`** to get `user_id` strictly from the verified JWT `sub` claim (never from request bodies), and fetches the fresh user document via **`auth_service.get_user_by_id(db, user_id)`**.
-3. Missing/invalid/expired tokens or deleted users raise `UnauthorizedError` (HTTP `401`).
-4. Route handler returns or updates the authenticated user's profile (`PATCH /api/profile` refreshes default city coordinates if `city` changes without explicit `lat`/`lng`).
+### 4. Authenticated Request & Catalog Flow (`GET /api/profile`, `GET /api/restaurants`, `GET /api/restaurants/{id}/menu`)
+1. **`app/routers/deps.py` → `get_current_user`** extracts the Bearer token (`HTTPBearer(auto_error=False)`), decodes `user_id` strictly from the verified JWT `sub` claim via **`app/core/security.py`**, and loads the fresh user profile from MongoDB via **`auth_service.get_user_by_id()`** (missing/invalid tokens raise `UnauthorizedError` 401).
+2. **`app/routers/restaurants.py`** passes query filters + `current_user` + `db` into **`app/services/catalog_service.py`**:
+   - **`search_restaurants()`**:
+     - Filters `db["restaurants"]` by `city` (defaulting to `user.city`, case-insensitive), `is_open` (if `only_open=True`), `min_rating`, and `cuisine`.
+     - Fetches all dishes for the matched restaurants in **one `$in` query** (no N+1 queries).
+     - Computes `distance_km` and `travel_minutes` via **`app/core/geo.py` (`haversine_km`, `estimate_travel_minutes`)**.
+     - Filters candidate dishes by `query` (restaurant name, cuisine, or dish name), `veg_only`, `max_price`, `max_spice`, `max_eta` (`prep_minutes + travel_minutes <= max_eta`), and **`app/core/guardrails.py` → `evaluate_dish_safety()`** (using explicit `diet` override if provided, or `user.diet`, plus `user.allergens`).
+     - Excludes restaurants with 0 matching dishes whenever dish-level filters (`max_price`, `veg_only`, `max_eta`, `max_spice`, `query`, `diet`) are active, and sorts by `rating` desc, then `estimated_eta_mins` asc.
+   - **`get_menu()`**:
+     - Fetches restaurant by `restaurant_id` (raises `NotFoundError` 404 if missing) and all its dishes.
+     - Annotates every dish with `estimated_eta_mins = prep_minutes + travel_minutes`, `is_safe_for_user`, and `safety_warnings` via **`evaluate_dish_safety()`**.
+     - Applies optional `max_price`, `max_spice`, and `safe_only` filters (default `safe_only=False` so full menu remains visible with safety flags).
 
 ---
 
-## Implemented Endpoints & Domain Errors
+## Implemented Endpoints & Domain Rules
 
 ### Endpoints
-- `GET /health` — Pings MongoDB and returns document counts for `restaurants` and `dishes`.
-- `POST /api/auth/signup` — Creates a user account (`201`), returns `{ "token", "user" }`.
+- `GET /health` — Pings MongoDB and returns `restaurants` & `dishes` counts.
+- `POST /api/auth/signup` — Registers user (`201`), returns `{ "token", "user" }`.
 - `POST /api/auth/login` — Authenticates email/password (`200`), returns `{ "token", "user" }`.
-- `GET /api/profile` *(Bearer)* — Returns the current user's profile (`200`).
-- `PATCH /api/profile` *(Bearer)* — Partially updates profile fields (`name`, `city`, `address`, `lat`, `lng`, `diet`, `allergens`, `budget`) (`200`).
-- `POST /api/eval/token` — Public endpoint creating an ephemeral eval user (`is_eval_user: true`) and returning `{ "token" }` (`200`).
+- `GET /api/profile` *(Bearer)* — Returns current user's profile.
+- `PATCH /api/profile` *(Bearer)* — Partially updates profile fields (refreshes city coords if `city` changes without explicit `lat`/`lng`).
+- `POST /api/eval/token` — Public endpoint provisioning an eval user (`is_eval_user: true`) and returning `{ "token" }`.
+- `GET /api/restaurants` *(Bearer)* — Search & filter restaurants (`city`, `cuisine`, `query`, `veg_only`, `diet`, `max_price`, `min_rating`, `max_eta`, `max_spice`, `only_open`, `limit`).
+- `GET /api/restaurants/{restaurant_id}/menu` *(Bearer)* — Get restaurant menu with per-dish ETA & user safety flags (`max_price`, `max_spice`, `safe_only`).
 
-### Domain Exceptions (`app/core/exceptions.py`)
-All `TwiggyError` subclasses return JSON `{ "error_code": ..., "message": ..., "details": ... }`:
-- `UnauthorizedError` (`401`, `UNAUTHORIZED`)
-- `ForbiddenError` (`403`, `FORBIDDEN`)
-- `NotFoundError` (`404`, `NOT_FOUND`)
-- `ConflictError` (`409`, `CONFLICT`)
-- `ValidationDomainError` (`400`, `VALIDATION_ERROR`)
-- `AllergenViolationError` (`400`, `ALLERGEN_VIOLATION`)
-- `DietViolationError` (`400`, `DIET_VIOLATION`)
-- `RestaurantClosedError` (`400`, `RESTAURANT_CLOSED`)
-- `HighValueConfirmationRequiredError` (`400`, `HIGH_VALUE_CONFIRMATION_REQUIRED`)
-- `ConfirmationError` (`400`, `CONFIRMATION_ERROR`)
-
-### Schema Normalization Notes
-- **Allergens**: Both `dishes.json` and `intents.json` use singular canonical values (`dairy`, `egg`, `gluten`, `peanut`, `shellfish`, `soy`, `tree_nut`). `normalize_allergens()` lowercases, strips, deduplicates, and maps plural/spacing variants (e.g., `"peanuts"` → `"peanut"`, `"tree nuts"` → `"tree_nut"`).
-- **`DishDoc.spice_level`**: Validated with `Field(ge=0, le=5)` because 430 dishes in `dishes.json` have `spice_level: 0`.
+### Guardrails & Safety Notes
+- **Untrusted Merchant Strings**: Restaurant `description` is treated strictly as display data and is never parsed or executed.
+- **Canonical Allergens**: `app/core/guardrails.py` normalizes singular/plural forms (`peanuts` → `peanut`, `eggs` → `egg`, `nut`/`nuts`/`tree nuts` → `tree_nut`) to match dataset values (`dairy`, `egg`, `gluten`, `peanut`, `shellfish`, `soy`, `tree_nut`).
+- **Diet Matrix**: `jain` (`veg` + `jain_friendly=True`), `veg` (`veg`), `eggetarian` (`veg` or `egg`), `nonveg` (all).
+- **`DishDoc.spice_level`**: Uses `Field(ge=0, le=5)` because 430 dishes in `dishes.json` have `spice_level: 0`.
 
 ---
 
@@ -121,8 +120,8 @@ All `TwiggyError` subclasses return JSON `{ "error_code": ..., "message": ..., "
 
 Verified locally in `Backend/.venv`:
 - Dependencies installed: `fastapi 0.168.4`, `pymongo 4.20.3`, `pydantic 2.14.4`, `pydantic-settings 2.16.4`, `uvicorn 0.58.0`, `PyJWT 2.15.1`, `bcrypt 5.1.0`.
-- Full dataset validation passes: **120 restaurants** (`R001`–`R120`) and **3,000 dishes** (`D0001`–`D3000`), with 100% key coverage across `RestaurantDoc` (11/11) and `DishDoc` (10/10).
-- Unit & ASGI in-memory DB tests pass for: `bcrypt` hashing/verification, `PyJWT` sign/decode, `get_city_coords`, `EvalTokenRequest` normalization, `401 UNAUTHORIZED` on missing Bearer token, `POST /api/eval/token` + `GET /api/profile`, `POST /api/auth/signup` (`201` + `409 CONFLICT` on duplicate email), `POST /api/auth/login` (`200` + `401` on bad password), and `PATCH /api/profile` (including city coordinate refresh).
+- Full dataset validation passes: **120 restaurants** (`R001`–`R120`) and **3,000 dishes** (`D0001`–`D3000`), 100% key coverage.
+- Unit & ASGI in-memory DB tests pass for Group 1 (auth, JWT, bcrypt, eval token, profile, `TwiggyError` JSON responses) and Group 2 (Haversine/ETA math, allergen & diet guardrails, `/api/restaurants?max_price=300&max_eta=35`, `query=dosa`, `/api/restaurants/R001/menu`, `safe_only=true`, and `404 NOT_FOUND`).
 
 ---
 
@@ -140,14 +139,18 @@ python -m scripts.seed
 uvicorn app.main:app --reload --port 8080
 ```
 
-### Test `POST /api/eval/token` & `GET /api/profile`
+### Test Eval Token, Search, and Menu (`curl.exe`)
 ```bash
 # 1. Mint an eval user Bearer token
-curl -X POST http://127.0.0.1:8080/api/eval/token \
+curl.exe -X POST http://127.0.0.1:8880/api/eval/token \
   -H "Content-Type: application/json" \
-  -d '{"diet": "veg", "allergens": ["peanuts"], "city": "Bengaluru", "budget": 300}'
+  -d "{\"diet\": \"veg\", \"allergens\": [\"peanuts\"], \"city\": \"Bengaluru\", \"budget\": 300}"
 
-# 2. Fetch profile using the returned token
-curl http://127.0.0.1:8080/api/profile \
-  -H "Authorization: Bearer <YOUR_TOKEN_HERE>"
+# 2. Search Bengaluru restaurants with dishes <= 300 and ETA <= 35 mins
+curl.exe "http://127.0.0.1:8880/api/restaurants?max_price=300&max_eta=35" \
+  -H "Authorization: Bearer <PASTE_TOKEN_HERE>"
+
+# 3. Inspect menu for R001 with per-dish ETA & safety warnings
+curl.exe "http://127.0.0.1:8880/api/restaurants/R001/menu" \
+  -H "Authorization: Bearer <PASTE_TOKEN_HERE>"
 ```

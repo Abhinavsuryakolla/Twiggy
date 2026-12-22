@@ -2,40 +2,10 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-_ALLERGEN_ALIASES: dict[str, str] = {
-    "peanuts": "peanut",
-    "eggs": "egg",
-    "tree_nuts": "tree_nut",
-    "tree nuts": "tree_nut",
-    "tree nut": "tree_nut",
-    "tree-nut": "tree_nut",
-    "tree-nuts": "tree_nut",
-    "treenut": "tree_nut",
-    "treenuts": "tree_nut",
-}
+from app.core.guardrails import normalize_allergen_list
 
-
-def normalize_allergens(value: Any) -> list[str]:
-    """Normalize allergen labels to canonical lowercase, stripped, deduplicated strings."""
-    if value is None or value == "":
-        return []
-    if isinstance(value, str):
-        items: Any = value.split(";") if ";" in value else value.split(",")
-    elif isinstance(value, (list, tuple, set)):
-        items = value
-    else:
-        return value
-
-    cleaned: list[str] = []
-    seen: set[str] = set()
-    for item in items:
-        text = item if isinstance(item, str) else str(item)
-        normalized = text.strip().lower()
-        normalized = _ALLERGEN_ALIASES.get(normalized, normalized)
-        if normalized and normalized not in seen:
-            seen.add(normalized)
-            cleaned.append(normalized)
-    return cleaned
+# Re-export order-preserving list normalizer for sibling schemas (e.g. auth.py).
+normalize_allergens = normalize_allergen_list
 
 
 class RestaurantDoc(BaseModel):
@@ -75,4 +45,58 @@ class DishDoc(BaseModel):
     @field_validator("allergens", mode="before")
     @classmethod
     def _normalize_allergens(cls, value: Any) -> list[str]:
-        return normalize_allergens(value)
+        return normalize_allergen_list(value)
+
+
+class RestaurantSearchItem(BaseModel):
+    """Restaurant search result enriched with user distance, ETA, and dish summary."""
+
+    id: str
+    name: str
+    city: str
+    cuisine: str
+    description: str
+    lat: float
+    lng: float
+    rating: float
+    open_hours: str
+    is_open: bool
+    price_band: int
+    distance_km: float
+    estimated_eta_mins: int
+    min_dish_price: float | None = None
+    matching_dishes_count: int
+
+
+class RestaurantSearchResponse(BaseModel):
+    """Response payload for restaurant search."""
+
+    city: str
+    total: int
+    restaurants: list[RestaurantSearchItem]
+
+
+class MenuDishItem(BaseModel):
+    """Menu dish enriched with user-specific ETA and safety evaluation."""
+
+    id: str
+    restaurant_id: str
+    name: str
+    veg_type: Literal["veg", "egg", "nonveg"]
+    jain_friendly: bool
+    spice_level: int
+    allergens: list[str]
+    price: float
+    prep_minutes: int
+    rating: float
+    estimated_eta_mins: int
+    is_safe_for_user: bool
+    safety_warnings: list[str]
+
+
+class MenuResponse(BaseModel):
+    """Response payload for a restaurant menu."""
+
+    restaurant: RestaurantSearchItem
+    total_dishes: int
+    dishes: list[MenuDishItem]
