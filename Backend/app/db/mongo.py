@@ -15,7 +15,7 @@ async def connect_db() -> AsyncDatabase:
             raise RuntimeError(
                 "MONGODB_URI is not set. Configure it in .env or environment variables."
             )
-        _client = AsyncMongoClient(settings.MONGODB_URI)
+        _client = AsyncMongoClient(settings.MONGODB_URI, tz_aware=True)
         _db = _client[settings.MONGODB_DB_NAME]
     return _db
 
