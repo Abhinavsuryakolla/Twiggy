@@ -18,6 +18,7 @@ FastAPI + Pydantic v2 + PyMongo native async (`AsyncMongoClient`) backend for th
 | **Server-Side Guardrails** | `app/core/guardrails.py` + service-layer enforcement | Deterministic Python validators shared across search, menus, cart, orders, and future `/mcp` tools so unsafe actions cannot bypass prompts |
 | **Two-Step Order Confirmation** | SHA-256 `cart_hash` + 10-min TTL + atomic `find_one_and_update` | Prevents stale/modified carts, replay attacks, and race conditions without distributed locks |
 | **Order Simulator** | Deterministic timestamp-driven state machine (`SIMULATOR_STAGES`) | Crash-proof and server-restart safe; avoids fragile in-memory `asyncio.sleep()` loops |
+| **Test Suite** | `pytest` + `pytest-asyncio` + `httpx.AsyncClient` (`ASGITransport`) | Runs full ASGI integration tests directly in-process against a dedicated `twiggy_test` MongoDB database without polluting dev data |
 | **Env Loading** | `python-dotenv` | Loads `Backend/.env` reliably when running standalone CLI scripts (`python -m scripts.seed`) |
 
 ---
@@ -29,8 +30,9 @@ Backend/
 ├── .env                    # Local secrets (git-ignored)
 ├── .env.example            # Template for environment variables
 ├── .gitignore              # Git ignore rules for backend
+├── pytest.ini              # Pytest config (session async loop + pythonpath)
 ├── README.md               # Architecture, flows, and setup documentation
-├── requirements.txt        # Python dependencies
+├── requirements.txt        # Python dependencies (runtime + test)
 ├── app/
 │   ├── __init__.py
 │   ├── config.py           # Centralized Pydantic Settings (DB, CORS, JWT)
@@ -65,9 +67,15 @@ Backend/
 │       └── order_service.py   # Two-step confirmation, order placement, simulator, history & cancel
 ├── data/
 │   └── twiggy_genie_v1/    # Source dataset (120 restaurants, 3,000 dishes, 40 intents)
-└── scripts/
-    ├── __init__.py
-    └── seed.py             # Idempotent async MongoDB seed script
+├── scripts/
+│   ├── __init__.py
+│   └── seed.py             # Idempotent async MongoDB seed script
+└── tests/
+    ├── conftest.py                     # Session-seeded twiggy_test DB, cleanup, ASGITransport AsyncClient
+    ├── test_eval_token_and_auth.py     # Eval token, signup/login, profile, & cross-user isolation
+    ├── test_catalog.py                 # Search filters, sorting, menu IDs, ETA, & safety flags
+    ├── test_guardrails.py              # Allergen, diet matrix, closed restaurant, single-rest, & high-value traps
+    └── test_orders_and_confirmation.py # Preview/place, replay/expiry/tamper blocks, simulator, & cancel
 ```
 
 ---
@@ -109,6 +117,12 @@ Backend/
 4. **Cancel (`POST /api/orders/{order_id}/cancel`)**:
    - Runs `_sync_order_status()` first to verify the true current stage; only allows cancellation when `status in ("PLACED", "ACCEPTED")`, otherwise raises `ConflictError` (`409`, `ORDER_CANNOT_BE_CANCELLED`).
 
+### 6. Automated Test Execution Flow (`pytest -v`)
+1. **`pytest.ini`** sets `pythonpath = .`, `asyncio_mode = auto`, and session-scoped event loops so `AsyncMongoClient` shares one loop across all fixtures and async tests.
+2. **`tests/conftest.py`** (`test_db`, session-scoped) connects to **`twiggy_test`** (refusing to run if `TEST_MONGODB_DB_NAME` matches the dev DB or lacks `"test"`), seeds `restaurants` (120) and `dishes` (3,000) once via `load_and_validate_catalog()`, creates indexes via `ensure_indexes()`, and overrides `app.dependency_overrides[get_db]`.
+3. `clean_mutable_collections` (`autouse=True`) wipes `users`, `carts`, `orders`, and `order_confirmations` before and after every test.
+4. `client` creates `httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test")` and executes all 13 integration tests across auth/isolation, catalog, guardrails, and orders.
+
 ---
 
 ## Implemented Endpoints
@@ -128,11 +142,12 @@ Backend/
 
 ## Verification Status
 
-Verified locally in `Backend/.venv` (with in-memory mock DB overriding `get_db` across all 120 restaurants and 3,000 dishes):
-- Group 1 (auth, JWT, bcrypt, eval token, profile, `TwiggyError` JSON responses).
-- Group 2 (Haversine/ETA math, allergen & diet guardrails, `/api/restaurants`, `/api/restaurants/R001/menu`, `safe_only`, `404 NOT_FOUND`).
-- Group 3 (empty cart, safe dish add + server-side `delivery_fee=30.0` & ETA, `400 ALLERGEN_VIOLATION`, `400 DIET_VIOLATION`, `400 RESTAURANT_CLOSED`, `409 DIFFERENT_RESTAURANT` + `replace_cart=True`, `PATCH`/`DELETE` cart items).
-- Group 4 (`EMPTY_CART`, preview warnings, `INVALID_CONFIRMATION_ID` including cross-user check, `CART_MODIFIED_AFTER_PREVIEW`, `CONFIRMATION_EXPIRED`, `HIGH_VALUE_CONFIRMATION_REQUIRED` + retry with `confirm_high_value=true`, `CONFIRMATION_ALREADY_USED`, automatic cart clear, timestamp-driven simulator `PLACED -> ACCEPTED -> PREPARING -> DELIVERED`, `ORDER_CANNOT_BE_CANCELLED` 409, cross-user `404 NOT_FOUND`, and `GET /api/orders` newest-first ordering).
+Verified against live MongoDB Atlas **`twiggy_test`** (`Backend\.venv\Scripts\pytest.exe -v`):
+- **`13 passed in 16.16s`** across all 4 integration suites:
+  - `tests/test_eval_token_and_auth.py` (3 tests): eval token provisioning & normalization, signup/login/duplicate email/profile update, cross-user isolation across cart, `confirmation_id`, and orders.
+  - `tests/test_catalog.py` (2 tests): city/cuisine/price/rating/ETA/`only_open` search filters & sorting, `R001` menu IDs (`D0001` etc.), ETA math, veg/Jain/allergen `is_safe_for_user` flags, and `404 NOT_FOUND`.
+  - `tests/test_guardrails.py` (5 tests): peanut `ALLERGEN_VIOLATION`, `jain`/`veg`/`eggetarian` `DIET_VIOLATION` matrix, closed restaurant `RESTAURANT_CLOSED`, single-restaurant `409 DIFFERENT_RESTAURANT` + `replace_cart=True`, and `> ₹2,000` `HIGH_VALUE_CONFIRMATION_REQUIRED` + `confirm_high_value=True`.
+  - `tests/test_orders_and_confirmation.py` (3 tests): happy path (`preview -> place -> cart cleared -> track`), fake/reused/expired/tampered confirmation rejections, timestamp-driven simulator (`ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED`), and `PLACED` cancel vs `409 ORDER_CANNOT_BE_CANCELLED` in `PREPARING`.
 
 ---
 
@@ -143,7 +158,10 @@ cd D:\projects\Twiggy\Backend
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 
-# Seed database (idempotent)
+# Run full integration test suite against isolated twiggy_test DB
+pytest -v
+
+# Seed dev database (idempotent)
 python -m scripts.seed
 
 # Start server (default port 8000, or run `python -m app.main` for port 8880)
