@@ -1,4 +1,4 @@
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, status
@@ -8,21 +8,23 @@ from fastapi.responses import JSONResponse
 from app.config import settings
 from app.core.exceptions import TwiggyError
 from app.db.mongo import close_db, connect_db, ensure_indexes, get_db
+from app.mcp.server import get_mcp_asgi_app, mcp
 from app.routers.auth import router as auth_router
 from app.routers.cart import router as cart_router
 from app.routers.orders import router as orders_router
 from app.routers.restaurants import router as restaurants_router
 
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Manage MongoDB Atlas connection and index creation across app lifespan."""
-    db = await connect_db()
-    await db.command("ping")
-    await ensure_indexes(db)
-    try:
+    """Manage MongoDB Atlas connection, indexes, and MCP session manager."""
+    async with AsyncExitStack() as stack:
+        db = await connect_db()
+        await db.command("ping")
+        await ensure_indexes(db)
+        stack.push_async_callback(close_db)
+        await stack.enter_async_context(mcp.session_manager.run())
         yield
-    finally:
-        await close_db()
 
 
 app = FastAPI(
@@ -37,6 +39,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Mcp-Session-Id"],
 )
 
 
@@ -82,7 +85,10 @@ async def health_check() -> dict[str, str | int]:
         "dishes_count": dishes_count,
     }
 
-if __name__=="__main__":
+
+app.mount("/", get_mcp_asgi_app())
+
+if __name__ == "__main__":
     uvicorn.run("app.main:app", host="127.0.0.1", port=8880, reload=True)
 
   

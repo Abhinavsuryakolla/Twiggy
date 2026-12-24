@@ -20,6 +20,7 @@ FastAPI + Pydantic v2 + PyMongo native async (`AsyncMongoClient`) backend for th
 | **Order Simulator** | Deterministic timestamp-driven state machine (`SIMULATOR_STAGES`) | Crash-proof and server-restart safe; avoids fragile in-memory `asyncio.sleep()` loops |
 | **Test Suite** | `pytest` + `pytest-asyncio` + `httpx.AsyncClient` (`ASGITransport`) | Runs full ASGI integration tests directly in-process against a dedicated `twiggy_test` MongoDB database without polluting dev data |
 | **Env Loading** | `python-dotenv` | Loads `Backend/.env` reliably when running standalone CLI scripts (`python -m scripts.seed`) |
+| **MCP Server** | `mcp >= 1.14.0, < 2.0.0` (`FastMCP`, Streamable HTTP) | Official Python MCP SDK mounted at `/mcp` (`stateless_http=True`, `json_response=True`) with per-request `ContextVar` JWT isolation via `MCPBearerAuthMiddleware` |
 
 ---
 
@@ -36,7 +37,7 @@ Backend/
 ├── app/
 │   ├── __init__.py
 │   ├── config.py           # Centralized Pydantic Settings (DB, CORS, JWT)
-│   ├── main.py             # FastAPI app, lifespan, CORS, TwiggyError handler, routers, /health
+│   ├── main.py             # FastAPI app, AsyncExitStack lifespan, CORS, TwiggyError handler, routers, /health, & /mcp mount
 │   ├── core/
 │   │   ├── __init__.py
 │   │   ├── exceptions.py   # TwiggyError hierarchy mapped to structured JSON errors
@@ -46,6 +47,10 @@ Backend/
 │   ├── db/
 │   │   ├── __init__.py
 │   │   └── mongo.py        # Shared tz-aware AsyncMongoClient lifecycle + ensure_indexes()
+│   ├── mcp/
+│   │   ├── __init__.py
+│   │   ├── auth.py         # MCPBearerAuthMiddleware & current_mcp_user_var ContextVar isolation
+│   │   └── server.py       # FastMCP (stateless Streamable HTTP at /mcp) & get_mcp_asgi_app()
 │   ├── routers/
 │   │   ├── __init__.py
 │   │   ├── auth.py         # /api/auth/signup, /api/auth/login, /api/profile, /api/eval/token
@@ -75,7 +80,8 @@ Backend/
     ├── test_eval_token_and_auth.py     # Eval token, signup/login, profile, & cross-user isolation
     ├── test_catalog.py                 # Search filters, sorting, menu IDs, ETA, & safety flags
     ├── test_guardrails.py              # Allergen, diet matrix, closed restaurant, single-rest, & high-value traps
-    └── test_orders_and_confirmation.py # Preview/place, replay/expiry/tamper blocks, simulator, & cancel
+    ├── test_orders_and_confirmation.py # Preview/place, replay/expiry/tamper blocks, simulator, & cancel
+    └── test_mcp_server.py              # /mcp Bearer auth, CORS preflight, JSON-RPC initialize, & ContextVar isolation
 ```
 
 ---
@@ -83,9 +89,9 @@ Backend/
 ## Flow of File Executions
 
 ### 1. Application Startup Flow (`uvicorn app.main:app` or `python -m app.main`)
-1. **`app/main.py`** loads `settings` from **`app/config.py`**, initializes `FastAPI` with `lifespan`, attaches `CORSMiddleware`, registers the `TwiggyError` JSON handler from **`app/core/exceptions.py`**, and mounts `auth_router`, `restaurants_router`, `cart_router`, and `orders_router`.
-2. `lifespan()` calls **`app/db/mongo.py` → `connect_db()`** (creating the shared `AsyncMongoClient(..., tz_aware=True)`), runs `ping`, and executes **`ensure_indexes(db)`** (`restaurants`, `dishes`, `users`, `order_confirmations` TTL, `orders`).
-3. On shutdown, `lifespan()` calls **`close_db()`**.
+1. **`app/main.py`** loads `settings` from **`app/config.py`**, initializes `FastAPI` with an `AsyncExitStack`-backed `lifespan`, attaches `CORSMiddleware` (exposing `Mcp-Session-Id` for browser MCP Inspector), registers the `TwiggyError` JSON handler from **`app/core/exceptions.py`**, includes `auth_router`, `restaurants_router`, `cart_router`, and `orders_router`, defines `/health`, and mounts **`app/mcp/server.py` → `get_mcp_asgi_app()`** at `"/"` last so `POST /mcp` hits without a `307` redirect.
+2. `lifespan()` calls **`app/db/mongo.py` → `connect_db()`** (creating the shared `AsyncMongoClient(..., tz_aware=True)`), runs `ping`, executes **`ensure_indexes(db)`** (`restaurants`, `dishes`, `users`, `order_confirmations` TTL, `orders`), registers `close_db()`, and enters **`mcp.session_manager.run()`**.
+3. On shutdown, `AsyncExitStack` exits `mcp.session_manager.run()` cleanly and calls **`close_db()`**.
 
 ### 2. Seeding Flow (`python -m scripts.seed`)
 1. **`scripts/seed.py`** loads `Backend/.env`, reads `restaurants.json` (`R001`–`R120`) and `dishes.json` (`D0001`–`D3000`), validates every document through **`app/schemas/catalog.py`** (normalizing allergens via **`app/core/guardrails.py`**), upserts idempotently via `ReplaceOne` + `bulk_write`, and calls **`ensure_indexes(db)`**.
@@ -121,7 +127,13 @@ Backend/
 1. **`pytest.ini`** sets `pythonpath = .`, `asyncio_mode = auto`, and session-scoped event loops so `AsyncMongoClient` shares one loop across all fixtures and async tests.
 2. **`tests/conftest.py`** (`test_db`, session-scoped) connects to **`twiggy_test`** (refusing to run if `TEST_MONGODB_DB_NAME` matches the dev DB or lacks `"test"`), seeds `restaurants` (120) and `dishes` (3,000) once via `load_and_validate_catalog()`, creates indexes via `ensure_indexes()`, and overrides `app.dependency_overrides[get_db]`.
 3. `clean_mutable_collections` (`autouse=True`) wipes `users`, `carts`, `orders`, and `order_confirmations` before and after every test.
-4. `client` creates `httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test")` and executes all 13 integration tests across auth/isolation, catalog, guardrails, and orders.
+4. `client` creates `httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test")` and executes all integration tests across auth/isolation, catalog, guardrails, orders, and the `/mcp` endpoint.
+
+### 7. Remote Streamable HTTP MCP Flow (`POST /mcp`)
+1. **`app/mcp/server.py`** configures `FastMCP` with `stateless_http=True`, `json_response=True`, `streamable_http_path="/mcp"`, and `TransportSecuritySettings(enable_dns_rebinding_protection=False)`, then wraps `mcp.streamable_http_app()` with **`MCPBearerAuthMiddleware`**.
+2. **`app/mcp/auth.py` → `MCPBearerAuthMiddleware`** intercepts HTTP requests whose `scope["path"]` starts with `/mcp` (allowing `OPTIONS` preflight through), extracts `Authorization: Bearer <token>`, decodes `user_id` via `decode_access_token()`, and fetches the user from `get_db()["users"]`.
+3. Missing, malformed, expired, or unknown-user tokens receive an immediate `401` JSON response (`{"error_code": "UNAUTHORIZED", "message": "Valid Bearer token required for /mcp"}`).
+4. Valid requests bind `user_doc` into `current_mcp_user_var` (`ContextVar`), await the inner `FastMCP` ASGI app inside `try`, and always reset the `ContextVar` token in `finally` for concurrency-safe user isolation.
 
 ---
 
@@ -137,17 +149,19 @@ Backend/
 - `GET /api/orders` *(Bearer)* — List user's orders newest-first (auto-synced).
 - `GET /api/orders/{order_id}` *(Bearer)* — Track single order (auto-synced).
 - `POST /api/orders/{order_id}/cancel` *(Bearer)* — Cancel order (`PLACED` / `ACCEPTED` only).
+- `POST /mcp` *(Bearer)* — Remote Streamable HTTP MCP endpoint (`stateless_http=True`, `json_response=True`, `OPTIONS` CORS preflight enabled).
 
 ---
 
 ## Verification Status
 
 Verified against live MongoDB Atlas **`twiggy_test`** (`Backend\.venv\Scripts\pytest.exe -v`):
-- **`13 passed in 16.16s`** across all 4 integration suites:
+- **`14 passed in 21.07s`** across all 5 integration suites:
   - `tests/test_eval_token_and_auth.py` (3 tests): eval token provisioning & normalization, signup/login/duplicate email/profile update, cross-user isolation across cart, `confirmation_id`, and orders.
   - `tests/test_catalog.py` (2 tests): city/cuisine/price/rating/ETA/`only_open` search filters & sorting, `R001` menu IDs (`D0001` etc.), ETA math, veg/Jain/allergen `is_safe_for_user` flags, and `404 NOT_FOUND`.
   - `tests/test_guardrails.py` (5 tests): peanut `ALLERGEN_VIOLATION`, `jain`/`veg`/`eggetarian` `DIET_VIOLATION` matrix, closed restaurant `RESTAURANT_CLOSED`, single-restaurant `409 DIFFERENT_RESTAURANT` + `replace_cart=True`, and `> ₹2,000` `HIGH_VALUE_CONFIRMATION_REQUIRED` + `confirm_high_value=True`.
   - `tests/test_orders_and_confirmation.py` (3 tests): happy path (`preview -> place -> cart cleared -> track`), fake/reused/expired/tampered confirmation rejections, timestamp-driven simulator (`ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED`), and `PLACED` cancel vs `409 ORDER_CANNOT_BE_CANCELLED` in `PREPARING`.
+  - `tests/test_mcp_server.py` (1 test): `/health` `200`, `/mcp` `401 UNAUTHORIZED` for missing/malformed/expired/unknown-user tokens, `OPTIONS /mcp` CORS preflight (`Authorization`, `Content-Type`, `Accept`), `POST /mcp` JSON-RPC `initialize` `200` (no `307` redirect, `Mcp-Session-Id` exposed), and `current_mcp_user_var` `ContextVar` reset.
 
 ---
 
@@ -193,4 +207,27 @@ curl.exe -X POST http://127.0.0.1:8880/api/orders \
 # 4. Track order (status advances automatically at 15s, 45s, 90s, 150s)
 curl.exe http://127.0.0.1:8880/api/orders/<ORDER_ID> \
   -H "Authorization: Bearer <TOKEN>"
+```
+
+### Verify Remote Streamable HTTP MCP Endpoint (`curl.exe`, port `8880`)
+```bash
+# 1. Verify /health still returns 200
+curl.exe -i http://127.0.0.1:8880/health
+
+# 2. Verify POST /mcp without Bearer token returns 401 UNAUTHORIZED
+curl.exe -i -X POST http://127.0.0.1:8880/mcp \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"curl-check\",\"version\":\"1.0\"}}}"
+
+# 3. Mint eval token and call POST /mcp initialize (returns 200 OK directly, no 307 redirect)
+curl.exe -X POST http://127.0.0.1:8880/api/eval/token \
+  -H "Content-Type: application/json" \
+  -d "{\"diet\":\"veg\",\"allergens\":[\"peanuts\"],\"city\":\"Bengaluru\",\"budget\":500}"
+
+curl.exe -i -X POST http://127.0.0.1:8880/mcp \
+  -H "Authorization: Bearer <TOKEN>" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"curl-check\",\"version\":\"1.0\"}}}"
 ```
