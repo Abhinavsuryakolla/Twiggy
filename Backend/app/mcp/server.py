@@ -3,6 +3,8 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.types import ASGIApp
 
 from app.mcp.auth import MCPBearerAuthMiddleware
+from app.mcp.tools_cart import register_cart_tools
+from app.mcp.tools_catalog import register_catalog_tools
 
 MCP_INSTRUCTIONS = (
     "Twiggy Food Delivery MCP Server. "
@@ -24,6 +26,9 @@ mcp = FastMCP(
         enable_dns_rebinding_protection=False,
     ),
 )
+
+register_catalog_tools(mcp)
+register_cart_tools(mcp)
 
 
 def get_mcp_asgi_app() -> ASGIApp:

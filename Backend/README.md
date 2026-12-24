@@ -21,6 +21,7 @@ FastAPI + Pydantic v2 + PyMongo native async (`AsyncMongoClient`) backend for th
 | **Test Suite** | `pytest` + `pytest-asyncio` + `httpx.AsyncClient` (`ASGITransport`) | Runs full ASGI integration tests directly in-process against a dedicated `twiggy_test` MongoDB database without polluting dev data |
 | **Env Loading** | `python-dotenv` | Loads `Backend/.env` reliably when running standalone CLI scripts (`python -m scripts.seed`) |
 | **MCP Server** | `mcp >= 1.14.0, < 2.0.0` (`FastMCP`, Streamable HTTP) | Official Python MCP SDK mounted at `/mcp` (`stateless_http=True`, `json_response=True`) with per-request `ContextVar` JWT isolation via `MCPBearerAuthMiddleware` |
+| **MCP Tool Schemas & Errors** | Pydantic v2 `Annotated[..., Field(...)]` + `structured_output=True` + `MCPErrorPayload` | Exposes full JSON input/output schemas to MCP clients, reuses Phase 1 services directly without duplicating guardrails, and converts `TwiggyError` subclasses into compact JSON `isError=True` results without stack traces |
 
 ---
 
@@ -50,7 +51,10 @@ Backend/
 │   ├── mcp/
 │   │   ├── __init__.py
 │   │   ├── auth.py         # MCPBearerAuthMiddleware & current_mcp_user_var ContextVar isolation
-│   │   └── server.py       # FastMCP (stateless Streamable HTTP at /mcp) & get_mcp_asgi_app()
+│   │   ├── errors.py       # MCPErrorPayload, raise_mcp_tool_error(), & @mcp_tool_errors wrapper
+│   │   ├── server.py       # FastMCP (stateless Streamable HTTP at /mcp), tool registration, & get_mcp_asgi_app()
+│   │   ├── tools_cart.py   # add_to_cart, view_cart, update_cart_item, remove_from_cart, clear_cart
+│   │   └── tools_catalog.py # search_restaurants & get_menu calling catalog_service directly
 │   ├── routers/
 │   │   ├── __init__.py
 │   │   ├── auth.py         # /api/auth/signup, /api/auth/login, /api/profile, /api/eval/token
@@ -130,14 +134,18 @@ Backend/
 4. `client` creates `httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test")` and executes all integration tests across auth/isolation, catalog, guardrails, orders, and the `/mcp` endpoint.
 
 ### 7. Remote Streamable HTTP MCP Flow (`POST /mcp`)
-1. **`app/mcp/server.py`** configures `FastMCP` with `stateless_http=True`, `json_response=True`, `streamable_http_path="/mcp"`, and `TransportSecuritySettings(enable_dns_rebinding_protection=False)`, then wraps `mcp.streamable_http_app()` with **`MCPBearerAuthMiddleware`**.
+1. **`app/mcp/server.py`** configures `FastMCP` with `stateless_http=True`, `json_response=True`, `streamable_http_path="/mcp"`, and `TransportSecuritySettings(enable_dns_rebinding_protection=False)`, registers catalog & cart tools via **`register_catalog_tools(mcp)`** and **`register_cart_tools(mcp)`**, and wraps `mcp.streamable_http_app()` with **`MCPBearerAuthMiddleware`**.
 2. **`app/mcp/auth.py` → `MCPBearerAuthMiddleware`** intercepts HTTP requests whose `scope["path"]` starts with `/mcp` (allowing `OPTIONS` preflight through), extracts `Authorization: Bearer <token>`, decodes `user_id` via `decode_access_token()`, and fetches the user from `get_db()["users"]`.
 3. Missing, malformed, expired, or unknown-user tokens receive an immediate `401` JSON response (`{"error_code": "UNAUTHORIZED", "message": "Valid Bearer token required for /mcp"}`).
 4. Valid requests bind `user_doc` into `current_mcp_user_var` (`ContextVar`), await the inner `FastMCP` ASGI app inside `try`, and always reset the `ContextVar` token in `finally` for concurrency-safe user isolation.
+5. **Catalog & Cart Tool Execution (`app/mcp/tools_catalog.py`, `app/mcp/tools_cart.py`, `app/mcp/errors.py`)**:
+   - Each tool reads `db = get_db()` and `user = get_current_mcp_user()` and delegates directly to **`app/services/catalog_service.py`** (`search_restaurants`, `get_menu`) or **`app/services/cart_service.py`** (`add_item`, `get_cart`, `update_item`, `remove_item`, `clear_cart`)—preserving exact dataset IDs (`R001`–`R120`, `D0001`–`D3000`) and server-side guardrails.
+   - Restaurant `description` fields remain plain data strings inside `RestaurantSearchItem` and are never interpolated into prompts or instructions.
+   - `@mcp_tool_errors` catches any `TwiggyError` (`AllergenViolationError`, `DietViolationError`, `RestaurantClosedError`, `ConflictError`, `NotFoundError`, etc.) and calls `raise_mcp_tool_error()` to emit a compact JSON `MCPErrorPayload` (`ok=False`, `error_code`, `message`, `details`) via `ValueError` (serialized by FastMCP as `isError=True` without raw tracebacks).
 
 ---
 
-## Implemented Endpoints
+## Implemented Endpoints & MCP Tools
 
 - `GET /health` — MongoDB ping + `restaurants` & `dishes` counts.
 - `POST /api/auth/signup`, `POST /api/auth/login`, `POST /api/eval/token` — Auth & eval token minting.
@@ -149,19 +157,21 @@ Backend/
 - `GET /api/orders` *(Bearer)* — List user's orders newest-first (auto-synced).
 - `GET /api/orders/{order_id}` *(Bearer)* — Track single order (auto-synced).
 - `POST /api/orders/{order_id}/cancel` *(Bearer)* — Cancel order (`PLACED` / `ACCEPTED` only).
-- `POST /mcp` *(Bearer)* — Remote Streamable HTTP MCP endpoint (`stateless_http=True`, `json_response=True`, `OPTIONS` CORS preflight enabled).
+- `POST /mcp` *(Bearer)* — Remote Streamable HTTP MCP endpoint (`stateless_http=True`, `json_response=True`, `OPTIONS` CORS preflight enabled) exposing:
+  - Catalog tools: `search_restaurants`, `get_menu`
+  - Cart tools: `add_to_cart`, `view_cart`, `update_cart_item`, `remove_from_cart`, `clear_cart`
 
 ---
 
 ## Verification Status
 
 Verified against live MongoDB Atlas **`twiggy_test`** (`Backend\.venv\Scripts\pytest.exe -v`):
-- **`14 passed in 21.07s`** across all 5 integration suites:
+- **`14 passed in 23.47s`** across all 5 integration suites:
   - `tests/test_eval_token_and_auth.py` (3 tests): eval token provisioning & normalization, signup/login/duplicate email/profile update, cross-user isolation across cart, `confirmation_id`, and orders.
   - `tests/test_catalog.py` (2 tests): city/cuisine/price/rating/ETA/`only_open` search filters & sorting, `R001` menu IDs (`D0001` etc.), ETA math, veg/Jain/allergen `is_safe_for_user` flags, and `404 NOT_FOUND`.
   - `tests/test_guardrails.py` (5 tests): peanut `ALLERGEN_VIOLATION`, `jain`/`veg`/`eggetarian` `DIET_VIOLATION` matrix, closed restaurant `RESTAURANT_CLOSED`, single-restaurant `409 DIFFERENT_RESTAURANT` + `replace_cart=True`, and `> ₹2,000` `HIGH_VALUE_CONFIRMATION_REQUIRED` + `confirm_high_value=True`.
   - `tests/test_orders_and_confirmation.py` (3 tests): happy path (`preview -> place -> cart cleared -> track`), fake/reused/expired/tampered confirmation rejections, timestamp-driven simulator (`ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED`), and `PLACED` cancel vs `409 ORDER_CANNOT_BE_CANCELLED` in `PREPARING`.
-  - `tests/test_mcp_server.py` (1 test): `/health` `200`, `/mcp` `401 UNAUTHORIZED` for missing/malformed/expired/unknown-user tokens, `OPTIONS /mcp` CORS preflight (`Authorization`, `Content-Type`, `Accept`), `POST /mcp` JSON-RPC `initialize` `200` (no `307` redirect, `Mcp-Session-Id` exposed), and `current_mcp_user_var` `ContextVar` reset.
+  - `tests/test_mcp_server.py` (1 test): `/health` `200`, `/mcp` `401 UNAUTHORIZED`, `OPTIONS /mcp` CORS preflight, `initialize` `200`, `tools/list` schemas, `search_restaurants`, `get_menu` (`R001` + `NOT_FOUND`), `add_to_cart` guardrails (`ALLERGEN_VIOLATION`, `DIET_VIOLATION`, `RESTAURANT_CLOSED`, `DIFFERENT_RESTAURANT` + `replace_cart=True`), `view_cart` cross-user isolation, `update_cart_item`, `remove_from_cart`, `clear_cart`, and `ContextVar` reset.
 
 ---
 
