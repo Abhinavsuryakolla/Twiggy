@@ -18,7 +18,7 @@ FastAPI + Pydantic v2 + PyMongo native async (`AsyncMongoClient`) backend for th
 | **Server-Side Guardrails** | `app/core/guardrails.py` + service-layer enforcement | Deterministic Python validators shared across search, menus, cart, orders, and future `/mcp` tools so unsafe actions cannot bypass prompts |
 | **Two-Step Order Confirmation** | SHA-256 `cart_hash` + 10-min TTL + atomic `find_one_and_update` | Prevents stale/modified carts, replay attacks, and race conditions without distributed locks |
 | **Order Simulator** | Deterministic timestamp-driven state machine (`SIMULATOR_STAGES`) | Crash-proof and server-restart safe; avoids fragile in-memory `asyncio.sleep()` loops |
-| **Test Suite** | `pytest` + `pytest-asyncio` + `httpx.AsyncClient` (`ASGITransport`) | Runs full ASGI integration tests directly in-process against a dedicated `twiggy_test` MongoDB database without polluting dev data |
+| **Test Suite** | `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `mcp.ClientSession` (`streamablehttp_client`) | Runs REST integration tests via `ASGITransport` and real end-to-end MCP tests over TCP against an in-process Uvicorn server backed by `twiggy_test` |
 | **Env Loading** | `python-dotenv` | Loads `Backend/.env` reliably when running standalone CLI scripts (`python -m scripts.seed`) |
 | **MCP Server** | `mcp >= 1.14.0, < 2.0.0` (`FastMCP`, Streamable HTTP) | Official Python MCP SDK mounted at `/mcp` (`stateless_http=True`, `json_response=True`) with per-request `ContextVar` JWT isolation via `MCPBearerAuthMiddleware` |
 | **MCP Tool Schemas & Errors** | Pydantic v2 `Annotated[..., Field(...)]` + `structured_output=True` + `MCPErrorPayload` | Exposes full JSON input/output schemas to MCP clients, reuses Phase 1 services directly without duplicating guardrails, and converts `TwiggyError` subclasses into compact JSON `isError=True` results without stack traces |
@@ -86,7 +86,7 @@ Backend/
     ├── test_catalog.py                 # Search filters, sorting, menu IDs, ETA, & safety flags
     ├── test_guardrails.py              # Allergen, diet matrix, closed restaurant, single-rest, & high-value traps
     ├── test_orders_and_confirmation.py # Preview/place, replay/expiry/tamper blocks, simulator, & cancel
-    └── test_mcp_server.py              # /mcp Bearer auth, CORS preflight, JSON-RPC initialize, & ContextVar isolation
+    └── test_mcp_server.py              # End-to-end Streamable HTTP MCP tests via mcp.ClientSession + in-process Uvicorn
 ```
 
 ---
@@ -132,7 +132,7 @@ Backend/
 1. **`pytest.ini`** sets `pythonpath = .`, `asyncio_mode = auto`, and session-scoped event loops so `AsyncMongoClient` shares one loop across all fixtures and async tests.
 2. **`tests/conftest.py`** (`test_db`, session-scoped) connects to **`twiggy_test`** (refusing to run if `TEST_MONGODB_DB_NAME` matches the dev DB or lacks `"test"`), seeds `restaurants` (120) and `dishes` (3,000) once via `load_and_validate_catalog()`, creates indexes via `ensure_indexes()`, and overrides `app.dependency_overrides[get_db]`.
 3. `clean_mutable_collections` (`autouse=True`) wipes `users`, `carts`, `orders`, and `order_confirmations` before and after every test.
-4. `client` creates `httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test")` and executes all integration tests across auth/isolation, catalog, guardrails, orders, and the `/mcp` endpoint.
+4. `client` creates `httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test")` for REST tests, while **`tests/test_mcp_server.py`** binds a free localhost port with an in-process `uvicorn.Server` (backed by `twiggy_test`) and exercises `/mcp` over real HTTP via **`mcp.ClientSession`** + **`streamablehttp_client`**.
 
 ### 7. Remote Streamable HTTP MCP Flow (`POST /mcp`)
 1. **`app/mcp/server.py`** configures `FastMCP` with `stateless_http=True`, `json_response=True`, `streamable_http_path="/mcp"`, and `TransportSecuritySettings(enable_dns_rebinding_protection=False)`, registers all 11 tools via **`register_catalog_tools(mcp)`**, **`register_cart_tools(mcp)`**, and **`register_order_tools(mcp)`**, and wraps `mcp.streamable_http_app()` with **`MCPBearerAuthMiddleware`**.
@@ -169,12 +169,16 @@ Backend/
 ## Verification Status
 
 Verified against live MongoDB Atlas **`twiggy_test`** (`Backend\.venv\Scripts\pytest.exe -v`):
-- **`14 passed in 23.47s`** across all 5 integration suites:
+- **`17 passed in 78.95s`** across all 5 integration suites (plus **`4 passed in 40.22s`** standalone on `pytest -v tests/test_mcp_server.py`):
   - `tests/test_eval_token_and_auth.py` (3 tests): eval token provisioning & normalization, signup/login/duplicate email/profile update, cross-user isolation across cart, `confirmation_id`, and orders.
   - `tests/test_catalog.py` (2 tests): city/cuisine/price/rating/ETA/`only_open` search filters & sorting, `R001` menu IDs (`D0001` etc.), ETA math, veg/Jain/allergen `is_safe_for_user` flags, and `404 NOT_FOUND`.
   - `tests/test_guardrails.py` (5 tests): peanut `ALLERGEN_VIOLATION`, `jain`/`veg`/`eggetarian` `DIET_VIOLATION` matrix, closed restaurant `RESTAURANT_CLOSED`, single-restaurant `409 DIFFERENT_RESTAURANT` + `replace_cart=True`, and `> ₹2,000` `HIGH_VALUE_CONFIRMATION_REQUIRED` + `confirm_high_value=True`.
   - `tests/test_orders_and_confirmation.py` (3 tests): happy path (`preview -> place -> cart cleared -> track`), fake/reused/expired/tampered confirmation rejections, timestamp-driven simulator (`ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED`), and `PLACED` cancel vs `409 ORDER_CANNOT_BE_CANCELLED` in `PREPARING`.
-  - `tests/test_mcp_server.py` (1 test): `/health` `200`, `/mcp` `401 UNAUTHORIZED`, `OPTIONS /mcp` CORS preflight, `initialize` `200`, `tools/list` schemas, `search_restaurants`, `get_menu` (`R001` + `NOT_FOUND`), `add_to_cart` guardrails (`ALLERGEN_VIOLATION`, `DIET_VIOLATION`, `RESTAURANT_CLOSED`, `DIFFERENT_RESTAURANT` + `replace_cart=True`), `view_cart` cross-user isolation, `update_cart_item`, `remove_from_cart`, `clear_cart`, and `ContextVar` reset.
+  - `tests/test_mcp_server.py` (4 tests, real Streamable HTTP over in-process Uvicorn + `mcp.ClientSession` / `streamablehttp_client`):
+    1. `test_mcp_authentication_and_cors`: `/health` `200`, missing/garbage/expired Bearer token `401`, `OPTIONS /mcp` CORS preflight.
+    2. `test_mcp_tool_contract_and_schemas`: `session.list_tools()` confirms all 8 required tools with non-empty `inputSchema` & `outputSchema`.
+    3. `test_mcp_full_ordering_happy_path`: `POST /api/eval/token` → `search_restaurants` → `get_menu(R001)` → `add_to_cart(D0001)` → `view_cart` → `preview_order` → `place_order` → `track_order` → `cancel_order` + `ContextVar` cleanup.
+    4. `test_mcp_guardrail_traps_and_isolation`: `ALLERGEN_VIOLATION`, `DIET_VIOLATION` (Jain), `RESTAURANT_CLOSED`, `INVALID_CONFIRMATION_ID`, `CONFIRMATION_ALREADY_USED`, `CART_MODIFIED_AFTER_PREVIEW`, `HIGH_VALUE_CONFIRMATION_REQUIRED` + `confirm_high_value=True`, and User B cart/confirmation isolation.
 
 ---
 
@@ -243,4 +247,40 @@ curl.exe -i -X POST http://127.0.0.1:8880/mcp \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
   -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"curl-check\",\"version\":\"1.0\"}}}"
+```
+
+### Verify Live with MCP Inspector (`npx @modelcontextprotocol/inspector`)
+1. Start the Twiggy backend server on port `8880`:
+   ```powershell
+   cd D:\projects\Twiggy\Backend
+   .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8880
+   ```
+2. Mint a Bearer JWT via `POST /api/eval/token` (copy the returned `token`):
+   ```powershell
+   curl.exe -X POST http://127.0.0.1:8880/api/eval/token `
+     -H "Content-Type: application/json" `
+     -d "{\"diet\":\"veg\",\"allergens\":[\"peanuts\"],\"city\":\"Bengaluru\",\"budget\":500}"
+   ```
+3. Launch MCP Inspector in a separate terminal:
+   ```powershell
+   npx @modelcontextprotocol/inspector
+   ```
+4. In the MCP Inspector UI:
+   - Set **Transport Type** to `Streamable HTTP`.
+   - Set **URL** to `http://127.0.0.1:8880/mcp`.
+   - Under **Authentication / Custom Headers**, add header `Authorization` with value `Bearer <TOKEN>`.
+   - Click **Connect**, then inspect **Tools** (`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`, etc.) and run tool calls interactively.
+
+### Cursor / Claude Desktop Configuration (`mcpServers`)
+```json
+{
+  "mcpServers": {
+    "twiggy-commerce": {
+      "url": "http://127.0.0.1:8880/mcp",
+      "headers": {
+        "Authorization": "Bearer <TOKEN_FROM_POST_API_EVAL_TOKEN>"
+      }
+    }
+  }
+}
 ```
