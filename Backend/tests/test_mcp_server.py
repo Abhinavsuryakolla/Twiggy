@@ -219,6 +219,10 @@ async def test_mcp_auth_cors_catalog_and_cart_tools(
                 "update_cart_item",
                 "remove_from_cart",
                 "clear_cart",
+                "preview_order",
+                "place_order",
+                "track_order",
+                "cancel_order",
             }
             assert expected_tools.issubset(tools.keys())
             for name in expected_tools:
@@ -380,6 +384,179 @@ async def test_mcp_auth_cors_catalog_and_cart_tools(
             clr_res = await _mcp_call(client, token_a, "clear_cart", req_id=16)
             assert clr_res["isError"] is False
             assert clr_res["structuredContent"]["items"] == []
+
+            # 7. Order lifecycle via MCP: empty cart preview -> EMPTY_CART
+            empty_prev = await _mcp_call(client, token_a, "preview_order", req_id=17)
+            assert _extract_mcp_error_json(empty_prev)["error_code"] == "EMPTY_CART"
+
+            # Fake confirmation_id rejected
+            fake_place = await _mcp_call(
+                client,
+                token_a,
+                "place_order",
+                {"confirmation_id": "conf_does_not_exist"},
+                req_id=18,
+            )
+            assert (
+                _extract_mcp_error_json(fake_place)["error_code"]
+                == "INVALID_CONFIRMATION_ID"
+            )
+
+            # Add item -> preview -> tamper cart -> place fails with CART_MODIFIED_AFTER_PREVIEW
+            await _mcp_call(
+                client,
+                token_a,
+                "add_to_cart",
+                {"dish_id": "D0001", "quantity": 1},
+                req_id=19,
+            )
+            prev1 = await _mcp_call(client, token_a, "preview_order", req_id=20)
+            assert prev1["isError"] is False
+            prev1_data = prev1["structuredContent"]
+            conf1 = prev1_data["confirmation_id"]
+            assert conf1.startswith("conf_")
+            assert isinstance(prev1_data["expires_at"], str)
+
+            # User B cannot steal User A's confirmation_id
+            steal_res = await _mcp_call(
+                client,
+                token_b,
+                "place_order",
+                {"confirmation_id": conf1},
+                req_id=21,
+            )
+            assert (
+                _extract_mcp_error_json(steal_res)["error_code"]
+                == "INVALID_CONFIRMATION_ID"
+            )
+
+            # Tamper User A's cart after preview
+            await _mcp_call(
+                client,
+                token_a,
+                "update_cart_item",
+                {"dish_id": "D0001", "quantity": 2},
+                req_id=22,
+            )
+            tampered_res = await _mcp_call(
+                client,
+                token_a,
+                "place_order",
+                {"confirmation_id": conf1},
+                req_id=23,
+            )
+            assert (
+                _extract_mcp_error_json(tampered_res)["error_code"]
+                == "CART_MODIFIED_AFTER_PREVIEW"
+            )
+
+            # Fresh preview -> place -> replay blocked -> track -> cancel
+            prev2 = await _mcp_call(client, token_a, "preview_order", req_id=24)
+            assert prev2["isError"] is False
+            conf2 = prev2["structuredContent"]["confirmation_id"]
+
+            placed = await _mcp_call(
+                client,
+                token_a,
+                "place_order",
+                {"confirmation_id": conf2},
+                req_id=25,
+            )
+            assert placed["isError"] is False
+            ord_data = placed["structuredContent"]
+            order_id = ord_data["id"]
+            assert order_id.startswith("ORD_")
+            assert ord_data["status"] == "PLACED"
+            assert isinstance(ord_data["placed_at"], str)
+
+            # Replay rejected
+            replay = await _mcp_call(
+                client,
+                token_a,
+                "place_order",
+                {"confirmation_id": conf2},
+                req_id=26,
+            )
+            assert (
+                _extract_mcp_error_json(replay)["error_code"]
+                == "CONFIRMATION_ALREADY_USED"
+            )
+
+            # User B cannot track or cancel User A's order
+            track_b = await _mcp_call(
+                client, token_b, "track_order", {"order_id": order_id}, req_id=27
+            )
+            assert _extract_mcp_error_json(track_b)["error_code"] == "NOT_FOUND"
+
+            # Track & cancel while PLACED
+            track_a = await _mcp_call(
+                client, token_a, "track_order", {"order_id": order_id}, req_id=28
+            )
+            assert track_a["isError"] is False
+            assert track_a["structuredContent"]["status"] == "PLACED"
+
+            cancelled = await _mcp_call(
+                client, token_a, "cancel_order", {"order_id": order_id}, req_id=29
+            )
+            assert cancelled["isError"] is False
+            assert cancelled["structuredContent"]["status"] == "CANCELLED"
+
+            # High-value > ₹2,000 gate + confirm_high_value=True + simulator PREPARING block
+            await _mcp_call(
+                client,
+                token_a,
+                "add_to_cart",
+                {"dish_id": "D0001", "quantity": 15},
+                req_id=30,
+            )
+            hv_prev = await _mcp_call(client, token_a, "preview_order", req_id=31)
+            assert hv_prev["isError"] is False
+            hv_data = hv_prev["structuredContent"]
+            assert hv_data["total"] > 2000.0
+            assert hv_data["requires_high_value_confirmation"] is True
+            assert len(hv_data["warnings"]) >= 1
+            hv_conf = hv_data["confirmation_id"]
+
+            hv_blocked = await _mcp_call(
+                client,
+                token_a,
+                "place_order",
+                {"confirmation_id": hv_conf},
+                req_id=32,
+            )
+            assert (
+                _extract_mcp_error_json(hv_blocked)["error_code"]
+                == "HIGH_VALUE_CONFIRMATION_REQUIRED"
+            )
+
+            hv_ok = await _mcp_call(
+                client,
+                token_a,
+                "place_order",
+                {"confirmation_id": hv_conf, "confirm_high_value": True},
+                req_id=33,
+            )
+            assert hv_ok["isError"] is False
+            hv_order_id = hv_ok["structuredContent"]["id"]
+
+            # Backdate placed_at by 60s -> PREPARING -> cancel rejected with ORDER_CANNOT_BE_CANCELLED
+            await test_db["orders"].update_one(
+                {"_id": hv_order_id},
+                {"$set": {"placed_at": datetime.now(timezone.utc) - timedelta(seconds=60)}},
+            )
+            hv_track = await _mcp_call(
+                client, token_a, "track_order", {"order_id": hv_order_id}, req_id=34
+            )
+            assert hv_track["isError"] is False
+            assert hv_track["structuredContent"]["status"] == "PREPARING"
+
+            hv_cancel_fail = await _mcp_call(
+                client, token_a, "cancel_order", {"order_id": hv_order_id}, req_id=35
+            )
+            assert (
+                _extract_mcp_error_json(hv_cancel_fail)["error_code"]
+                == "ORDER_CANNOT_BE_CANCELLED"
+            )
 
             # ContextVar must be cleanly reset outside request scope
             assert current_mcp_user_var.get() is None
