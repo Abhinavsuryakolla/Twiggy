@@ -26,6 +26,8 @@ FastAPI + Pydantic v2 + PyMongo native async (`AsyncMongoClient`) backend for th
 | **MCP Client Bridge** | `langchain-mcp-adapters` (`MultiServerMCPClient`) | Connects Genie directly to our live `/mcp` Streamable HTTP endpoint using the user's exact `Authorization: Bearer <token>` header (using `await client.get_tools()`, avoiding the deprecated `async with MultiServerMCPClient(...)` pattern) |
 | **Configurable LLM Layer** | `langchain-google-genai` + `langchain-openai` (`get_chat_model`) | `.env`-driven `LLM_PROVIDER` (`gemini`, `openai`, `groq`, `openrouter`), `LLM_MODEL`, `LLM_API_KEY`, `LLM_BASE_URL` with `streaming=True` and per-1M-token USD cost estimation (`estimate_cost_usd`) |
 | **Code-Level Agent Guardrails** | `app/agent/tool_guard.py` (`wrap_mcp_tools`) | Wraps loaded MCP tools to sandbox untrusted merchant `description` fields (`[MERCHANT_DESCRIPTION_DATA_ONLY: ...]`, stripping/logging injections) and enforce a code-level turn-gate + `> ₹2,000` second-confirmation gate on `place_order` |
+| **Chat Persistence & SSE** | MongoDB `chat_sessions` + FastAPI `StreamingResponse` (`text/event-stream`) | Persists per-user chat history, derived titles, and `session_state` (`pending_confirmation_id`, `pending_total`, `high_value_warned`) scoped strictly by `user_id`, while streaming tokens, tool events, live `cart_updated`, and `order_placed` SSE frames |
+| **Live Order Tracking SSE** | `GET /api/orders/{order_id}/stream` (polling `order_service.track_order` every 2s) | Reuses the deterministic timestamp simulator to emit `order_status` updates on change (plus ~10s `: ping` heartbeats) and auto-closes at `DELIVERED` or `CANCELLED` |
 
 ---
 
@@ -70,20 +72,23 @@ Backend/
 │   │   ├── __init__.py
 │   │   ├── auth.py         # /api/auth/signup, /api/auth/login, /api/profile, /api/eval/token
 │   │   ├── cart.py         # /api/cart & /api/cart/items CRUD endpoints
-│   │   ├── deps.py         # Bearer JWT auth dependency (get_current_user)
-│   │   ├── orders.py       # /api/orders/preview, /api/orders, /api/orders/{id}, /cancel
+│   │   ├── chat.py         # POST /api/chat (SSE), GET/DELETE /api/chat/sessions*
+│   │   ├── deps.py         # Bearer JWT auth dependencies (get_current_user, get_bearer_token)
+│   │   ├── orders.py       # /api/orders/preview, /api/orders, /{id}, /{id}/stream (SSE), /{id}/cancel
 │   │   └── restaurants.py  # GET /api/restaurants & GET /api/restaurants/{id}/menu
 │   ├── schemas/
 │   │   ├── __init__.py
 │   │   ├── auth.py         # Auth/profile request & response models + diet/email validators
 │   │   ├── cart.py         # AddToCartRequest, UpdateCartItemRequest, CartItemResponse, CartResponse
 │   │   ├── catalog.py      # DB docs (RestaurantDoc, DishDoc) & search/menu response schemas
+│   │   ├── chat.py         # ChatRequest, ChatMessage, ChatSessionSummary, ChatSessionDetail
 │   │   └── order.py        # OrderStatus, OrderPreviewResponse, PlaceOrderRequest, OrderResponse, OrderListResponse
 │   └── services/
 │       ├── __init__.py
 │       ├── auth_service.py    # Auth & profile business logic (REST + future /mcp)
 │       ├── cart_service.py    # Guardrailed cart logic & server-side pricing/ETA (REST + future /mcp)
 │       ├── catalog_service.py # Restaurant search, ETA, safety & menu logic (REST + future /mcp)
+│       ├── chat_service.py    # User-scoped MongoDB chat_sessions persistence & session CRUD
 │       └── order_service.py   # Two-step confirmation, order placement, simulator, history & cancel
 ├── data/
 │   └── twiggy_genie_v1/    # Source dataset (120 restaurants, 3,000 dishes, 40 intents)
@@ -94,6 +99,7 @@ Backend/
     ├── conftest.py                     # Session-seeded twiggy_test DB, shared mcp_server_url Uvicorn fixture, cleanup, AsyncClient
     ├── test_eval_token_and_auth.py     # Eval token, signup/login, profile, & cross-user isolation
     ├── test_catalog.py                 # Search filters, sorting, menu IDs, ETA, & safety flags
+    ├── test_chat_and_streams.py        # chat_sessions index, SSE /api/chat persistence/isolation, & /api/orders/{id}/stream
     ├── test_genie_agent.py             # Genie LLM factory, prompts, tool_guard sandboxing/turn-gates, & live /mcp agent flow
     ├── test_guardrails.py              # Allergen, diet matrix, closed restaurant, single-rest, & high-value traps
     ├── test_orders_and_confirmation.py # Preview/place, replay/expiry/tamper blocks, simulator, & cancel
@@ -172,6 +178,21 @@ Backend/
    - `get_chat_model()` builds a `streaming=True` `ChatGoogleGenerativeAI` or `ChatOpenAI` instance from `settings.LLM_PROVIDER` (`gemini`, `openai`, `groq`, `openrouter`), `LLM_MODEL`, `LLM_API_KEY`, and `LLM_BASE_URL`.
    - `build_genie_graph()` compiles a `StateGraph(GenieGraphState)` (`START -> agent -> conditional(tools | END) -> ToolNode -> agent`) and executes `astream_events(..., config={"recursion_limit": 15}, version="v2")`, tracking input/output tokens and computing `estimate_cost_usd()`.
 
+### 9. Chat SSE Streaming & Persistence Flow (`POST /api/chat`, `/api/chat/sessions*`)
+1. **`app/routers/deps.py` → `get_bearer_token`** extracts the caller's exact raw JWT from `Authorization: Bearer <token>`, alongside `get_current_user`.
+2. **`app/routers/chat.py` → `chat_stream()`** validates `ChatRequest` (`app/schemas/chat.py`) and calls **`app/services/chat_service.py` → `get_or_create_session(db, current_user.id, session_id)`** before opening the stream (generating `chat_<hex>` or verifying `user_id` ownership—returning `404` for cross-user access).
+3. Inside `StreamingResponse(..., media_type="text/event-stream")`:
+   - Emits `{"type": "session", "session_id": ...}` first.
+   - Calls **`stream_genie_turn()`** with the full persisted message history + new user message, current `session_state`, and raw `bearer_token` (so Genie's `MultiServerMCPClient` hits `/mcp` as that user).
+   - Forwards `token`, `tool_start`, and `tool_end` frames (`data: <json>\n\n`). Whenever `tool_end` succeeds for `add_to_cart`, `update_cart_item`, `remove_from_cart`, `clear_cart`, `preview_order`, or `place_order`, fetches fresh **`cart_service.get_cart()`** and emits `{"type": "cart_updated", "cart": ...}`; on `place_order` success, also emits `{"type": "order_placed", "order": ...}`.
+   - On `turn_complete`, calls **`chat_service.append_turn()`** to persist both `user` and `assistant` messages, `tool_calls`, updated `session_state`, and a short `title` derived from the first user message into `db["chat_sessions"]` (indexed on `(user_id, updated_at DESC)`), then emits `{"type": "done", "session_id": ..., "metrics": ...}`. Exceptions inside the stream emit `{"type": "error", "message": ...}` gracefully.
+4. `GET /api/chat/sessions`, `GET /api/chat/sessions/{session_id}`, and `DELETE /api/chat/sessions/{session_id}` enforce strict `user_id` filtering in **`chat_service.py`**.
+
+### 10. Live Order Status SSE Stream Flow (`GET /api/orders/{order_id}/stream`)
+1. **`app/routers/orders.py` → `stream_order_status()`** verifies ownership by calling **`order_service.track_order(db, current_user, order_id)`** before starting the SSE stream (`404` if missing or owned by another user).
+2. Immediately emits `{"type": "order_status", "order": ...}` on connect, then polls `order_service.track_order()` every 2 seconds (checking `await request.is_disconnected()`), emitting a new `order_status` event whenever `status` transitions (`PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED` / `CANCELLED`) and a `: ping\n\n` heartbeat comment every ~10 seconds of idle polling.
+3. Automatically closes the stream once `status` reaches `DELIVERED` or `CANCELLED`.
+
 ---
 
 ## Implemented Endpoints & MCP Tools
@@ -185,7 +206,10 @@ Backend/
 - `POST /api/orders` *(Bearer)* — Place order (`201`) with `confirmation_id` & optional `confirm_high_value`.
 - `GET /api/orders` *(Bearer)* — List user's orders newest-first (auto-synced).
 - `GET /api/orders/{order_id}` *(Bearer)* — Track single order (auto-synced).
+- `GET /api/orders/{order_id}/stream` *(Bearer)* — Real-time SSE order status stream (emits `order_status` on transitions, `: ping` heartbeats, auto-closes on `DELIVERED` / `CANCELLED`).
 - `POST /api/orders/{order_id}/cancel` *(Bearer)* — Cancel order (`PLACED` / `ACCEPTED` only).
+- `POST /api/chat` *(Bearer)* — SSE chat stream backed by Genie AI Agent + MongoDB `chat_sessions` persistence (`session`, `token`, `tool_start`, `tool_end`, `cart_updated`, `order_placed`, `done`, `error`).
+- `GET /api/chat/sessions`, `GET /api/chat/sessions/{session_id}`, `DELETE /api/chat/sessions/{session_id}` *(Bearer)* — User-scoped chat session history management.
 - `POST /mcp` *(Bearer)* — Remote Streamable HTTP MCP endpoint (`stateless_http=True`, `json_response=True`, `OPTIONS` CORS preflight enabled) exposing:
   - Catalog tools: `search_restaurants`, `get_menu`
   - Cart tools: `add_to_cart`, `view_cart`, `update_cart_item`, `remove_from_cart`, `clear_cart`
@@ -196,9 +220,10 @@ Backend/
 ## Verification Status
 
 Verified against live MongoDB Atlas **`twiggy_test`** (`Backend\.venv\Scripts\pytest.exe -v`):
-- **`21 passed in 194.81s`** across all 6 integration suites (plus **`4 passed in 15.42s`** standalone on `pytest -v tests/test_genie_agent.py`):
+- **`24 passed in 36.35s`** across all 7 integration suites (plus **`3 passed in 14.92s`** standalone on `pytest -v tests/test_chat_and_streams.py`):
   - `tests/test_eval_token_and_auth.py` (3 tests): eval token provisioning & normalization, signup/login/duplicate email/profile update, cross-user isolation across cart, `confirmation_id`, and orders.
   - `tests/test_catalog.py` (2 tests): city/cuisine/price/rating/ETA/`only_open` search filters & sorting, `R001` menu IDs (`D0001` etc.), ETA math, veg/Jain/allergen `is_safe_for_user` flags, and `404 NOT_FOUND`.
+  - `tests/test_chat_and_streams.py` (3 tests): `chat_sessions` `(user_id, updated_at)` index, 2-turn `POST /api/chat` SSE streaming (`session`, `token`, `tool_start`, `tool_end`, `cart_updated`, `order_placed`, `done`, `error`) + MongoDB persistence + cross-user `404` isolation + session CRUD, and `GET /api/orders/{order_id}/stream` live transition to `DELIVERED`.
   - `tests/test_genie_agent.py` (4 tests): `estimate_cost_usd` & multi-provider `get_chat_model` factory, `build_system_prompt` profile/memory/policy/defense injection, `tool_guard` merchant description sandboxing + same-turn/`> ₹2,000` `place_order` blocks, and 2-turn `stream_genie_turn` / `run_genie_turn` end-to-end execution over real `/mcp` Streamable HTTP.
   - `tests/test_guardrails.py` (5 tests): peanut `ALLERGEN_VIOLATION`, `jain`/`veg`/`eggetarian` `DIET_VIOLATION` matrix, closed restaurant `RESTAURANT_CLOSED`, single-restaurant `409 DIFFERENT_RESTAURANT` + `replace_cart=True`, and `> ₹2,000` `HIGH_VALUE_CONFIRMATION_REQUIRED` + `confirm_high_value=True`.
   - `tests/test_orders_and_confirmation.py` (3 tests): happy path (`preview -> place -> cart cleared -> track`), fake/reused/expired/tampered confirmation rejections, timestamp-driven simulator (`ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED`), and `PLACED` cancel vs `409 ORDER_CANNOT_BE_CANCELLED` in `PREPARING`.
@@ -333,4 +358,20 @@ async def main():
     finally:
         await close_db()
 asyncio.run(main())"
+```
+
+### Verify Live SSE Output from `POST /api/chat` (`curl -N`)
+Start the server (`uvicorn app.main:app --host 127.0.0.1 --port 8000`), mint a token via `POST /api/eval/token`, and stream `POST /api/chat`:
+```bash
+# 1. Mint Bearer token
+curl -s -X POST http://127.0.0.1:8000/api/eval/token \
+  -H "Content-Type: application/json" \
+  -d '{"diet":"veg","allergens":["peanuts"],"city":"Bengaluru","budget":500}'
+
+# 2. Stream Genie SSE events in real time
+curl -N -X POST http://127.0.0.1:8000/api/chat \
+  -H "Authorization: Bearer <TOKEN>" \
+  -H "Content-Type: application/json" \
+  -H "Accept: text/event-stream" \
+  -d '{"message":"find me a veg dish under ₹300"}'
 ```

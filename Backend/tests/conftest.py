@@ -61,10 +61,10 @@ async def test_db() -> AsyncIterator[AsyncDatabase]:
 @pytest_asyncio.fixture(autouse=True)
 async def clean_mutable_collections(test_db: AsyncDatabase) -> AsyncIterator[None]:
     """Clean per-user mutable collections before and after each test."""
-    for name in ("users", "carts", "orders", "order_confirmations"):
+    for name in ("users", "carts", "orders", "order_confirmations", "chat_sessions"):
         await test_db[name].delete_many({})
     yield
-    for name in ("users", "carts", "orders", "order_confirmations"):
+    for name in ("users", "carts", "orders", "order_confirmations", "chat_sessions"):
         await test_db[name].delete_many({})
 
 

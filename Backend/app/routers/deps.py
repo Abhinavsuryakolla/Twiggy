@@ -11,6 +11,19 @@ from app.services import auth_service
 _bearer_scheme = HTTPBearer(auto_error=False)
 
 
+async def get_bearer_token(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
+) -> str:
+    """Return the raw Bearer JWT token from the Authorization header."""
+    if (
+        credentials is None
+        or credentials.scheme.lower() != "bearer"
+        or not credentials.credentials
+    ):
+        raise UnauthorizedError("Missing or invalid Bearer token.")
+    return credentials.credentials
+
+
 async def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
     db: AsyncDatabase = Depends(get_db),

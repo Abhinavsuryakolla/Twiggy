@@ -58,3 +58,6 @@ async def ensure_indexes(db: AsyncDatabase | None = None) -> None:
     await target_db["orders"].create_index(
         [("user_id", ASCENDING), ("placed_at", DESCENDING)]
     )
+    await target_db["chat_sessions"].create_index(
+        [("user_id", ASCENDING), ("updated_at", DESCENDING)]
+    )
