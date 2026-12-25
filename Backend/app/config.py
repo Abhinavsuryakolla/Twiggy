@@ -24,6 +24,13 @@ class Settings(BaseSettings):
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRE_MINUTES: int = 1440
 
+    # Genie AI Agent (LangGraph + MCP)
+    LLM_PROVIDER: str = "gemini"
+    LLM_MODEL: str = "gemini-2.5-flash"
+    LLM_API_KEY: str = ""
+    LLM_BASE_URL: str = ""
+    MCP_SERVER_URL: str = "http://127.0.0.1:8000/mcp"
+
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
     def parse_cors_origins(cls, value: str | list[str]) -> list[str]:

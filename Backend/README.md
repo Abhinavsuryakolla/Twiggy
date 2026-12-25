@@ -22,6 +22,10 @@ FastAPI + Pydantic v2 + PyMongo native async (`AsyncMongoClient`) backend for th
 | **Env Loading** | `python-dotenv` | Loads `Backend/.env` reliably when running standalone CLI scripts (`python -m scripts.seed`) |
 | **MCP Server** | `mcp >= 1.14.0, < 2.0.0` (`FastMCP`, Streamable HTTP) | Official Python MCP SDK mounted at `/mcp` (`stateless_http=True`, `json_response=True`) with per-request `ContextVar` JWT isolation via `MCPBearerAuthMiddleware` |
 | **MCP Tool Schemas & Errors** | Pydantic v2 `Annotated[..., Field(...)]` + `structured_output=True` + `MCPErrorPayload` | Exposes full JSON input/output schemas to MCP clients, reuses Phase 1 services directly without duplicating guardrails, and converts `TwiggyError` subclasses into compact JSON `isError=True` results without stack traces |
+| **Agent Orchestration** | `langgraph` (`StateGraph` + `ToolNode`, `recursion_limit=15`) | Explicit cyclic `agent <-> tools` loop with native `astream_events(..., version="v2")` token & tool streaming and hard step-cap protection against infinite loops |
+| **MCP Client Bridge** | `langchain-mcp-adapters` (`MultiServerMCPClient`) | Connects Genie directly to our live `/mcp` Streamable HTTP endpoint using the user's exact `Authorization: Bearer <token>` header (using `await client.get_tools()`, avoiding the deprecated `async with MultiServerMCPClient(...)` pattern) |
+| **Configurable LLM Layer** | `langchain-google-genai` + `langchain-openai` (`get_chat_model`) | `.env`-driven `LLM_PROVIDER` (`gemini`, `openai`, `groq`, `openrouter`), `LLM_MODEL`, `LLM_API_KEY`, `LLM_BASE_URL` with `streaming=True` and per-1M-token USD cost estimation (`estimate_cost_usd`) |
+| **Code-Level Agent Guardrails** | `app/agent/tool_guard.py` (`wrap_mcp_tools`) | Wraps loaded MCP tools to sandbox untrusted merchant `description` fields (`[MERCHANT_DESCRIPTION_DATA_ONLY: ...]`, stripping/logging injections) and enforce a code-level turn-gate + `> ₹2,000` second-confirmation gate on `place_order` |
 
 ---
 
@@ -37,8 +41,14 @@ Backend/
 ├── requirements.txt        # Python dependencies (runtime + test)
 ├── app/
 │   ├── __init__.py
-│   ├── config.py           # Centralized Pydantic Settings (DB, CORS, JWT)
+│   ├── config.py           # Centralized Pydantic Settings (DB, CORS, JWT, LLM_*, MCP_SERVER_URL)
 │   ├── main.py             # FastAPI app, AsyncExitStack lifespan, CORS, TwiggyError handler, routers, /health, & /mcp mount
+│   ├── agent/
+│   │   ├── __init__.py     # Genie AI Agent package marker
+│   │   ├── llm.py          # Configurable streaming LLM factory (gemini/openai/groq/openrouter) + estimate_cost_usd()
+│   │   ├── prompts.py      # build_system_prompt(): live profile, G2 past-order memory, ask-vs-act policy, injection defense
+│   │   ├── tool_guard.py   # Untrusted merchant description sandboxing + code-level place_order turn & >₹2,000 gates
+│   │   └── genie.py        # LangGraph StateGraph <-> ToolNode loop, stream_genie_turn(), & run_genie_turn()
 │   ├── core/
 │   │   ├── __init__.py
 │   │   ├── exceptions.py   # TwiggyError hierarchy mapped to structured JSON errors
@@ -81,9 +91,10 @@ Backend/
 │   ├── __init__.py
 │   └── seed.py             # Idempotent async MongoDB seed script
 └── tests/
-    ├── conftest.py                     # Session-seeded twiggy_test DB, cleanup, ASGITransport AsyncClient
+    ├── conftest.py                     # Session-seeded twiggy_test DB, shared mcp_server_url Uvicorn fixture, cleanup, AsyncClient
     ├── test_eval_token_and_auth.py     # Eval token, signup/login, profile, & cross-user isolation
     ├── test_catalog.py                 # Search filters, sorting, menu IDs, ETA, & safety flags
+    ├── test_genie_agent.py             # Genie LLM factory, prompts, tool_guard sandboxing/turn-gates, & live /mcp agent flow
     ├── test_guardrails.py              # Allergen, diet matrix, closed restaurant, single-rest, & high-value traps
     ├── test_orders_and_confirmation.py # Preview/place, replay/expiry/tamper blocks, simulator, & cancel
     └── test_mcp_server.py              # End-to-end Streamable HTTP MCP tests via mcp.ClientSession + in-process Uvicorn
@@ -145,6 +156,22 @@ Backend/
    - Restaurant `description` fields remain plain data strings inside `RestaurantSearchItem` and are never interpolated into prompts or instructions.
    - `@mcp_tool_errors` catches any `TwiggyError` (`AllergenViolationError`, `DietViolationError`, `RestaurantClosedError`, `ConflictError`, `NotFoundError`, `ConfirmationError`, `HighValueConfirmationRequiredError`, etc.) and calls `raise_mcp_tool_error()` to emit a compact JSON `MCPErrorPayload` (`ok=False`, `error_code`, `message`, `details`) via `ValueError` (serialized by FastMCP as `isError=True` without raw tracebacks).
 
+### 8. Genie AI Agent Execution Flow (`app/agent/`)
+1. **Entry (`app/agent/genie.py`)**:
+   - Callers invoke `stream_genie_turn(db, user, bearer_token, messages, session_state)` (yielding `token`, `tool_start`, `tool_end`, and `turn_complete` events) or `run_genie_turn(...)` (returning the final `turn_complete` dict with `assistant_text`, `tool_calls`, `updated_session_state`, and token/latency/cost `metrics`).
+   - `_normalize_messages()` converts dict or `BaseMessage` history to LangChain messages and extracts `latest_user_message`.
+2. **Profile + Preference Memory + Prompting (`app/agent/prompts.py`)**:
+   - `_load_past_orders()` queries the user's last 5 orders from `db["orders"]` (G2 Preference Memory) without bypassing `/mcp` for catalog/cart/order actions.
+   - `build_system_prompt(user, past_orders, guard_state)` injects live user constraints (`city`, `diet`, `allergens`, `budget`), recent restaurant/dish favorites, pending confirmation state, the 5-rule Ask-vs-Act policy (clarify once only if genuinely ambiguous; act immediately when actionable; multi-turn cart edits; mandatory `preview_order` summary before `place_order`; dedicated second confirmation when `total > ₹2,000`), and prompt-injection defense rules.
+3. **Remote `/mcp` Tool Loading & Guardrail Wrapping (`app/agent/tool_guard.py`)**:
+   - `_load_guarded_mcp_tools()` instantiates `MultiServerMCPClient({"twiggy": {"transport": "streamable_http", "url": settings.MCP_SERVER_URL, "headers": {"Authorization": "Bearer <token>"}}})` and awaits `client.get_tools()`.
+   - `wrap_mcp_tools()` wraps every loaded tool in a `StructuredTool` calling `orig_tool.ainvoke(..., config={"callbacks": []})` (suppressing duplicate nested callback events):
+     - **Untrusted-data sandboxing:** `search_restaurants` and `get_menu` responses have restaurant `description` fields sanitized (stripping & logging obvious injection directives) and wrapped in `[MERCHANT_DESCRIPTION_DATA_ONLY: ...]`.
+     - **Code-level `place_order` turn-gate & high-value gate:** `preview_order` records `preview_called_this_turn = True`, `pending_confirmation_id`, and `pending_total` (cart-mutating tools clear pending confirmation). Any `place_order` call in the same turn as `preview_order`, without a pending preview, or without explicit approval in `latest_user_message` is blocked before hitting `/mcp` (`BLOCKED BY SAFETY GUARDRAIL`). If `pending_total > 2000` and `high_value_warned` is `False`, `place_order` is blocked once, `high_value_warned` flips to `True`, and the model is instructed to request a dedicated second confirmation.
+4. **LLM & Graph Execution (`app/agent/llm.py`, `app/agent/genie.py`)**:
+   - `get_chat_model()` builds a `streaming=True` `ChatGoogleGenerativeAI` or `ChatOpenAI` instance from `settings.LLM_PROVIDER` (`gemini`, `openai`, `groq`, `openrouter`), `LLM_MODEL`, `LLM_API_KEY`, and `LLM_BASE_URL`.
+   - `build_genie_graph()` compiles a `StateGraph(GenieGraphState)` (`START -> agent -> conditional(tools | END) -> ToolNode -> agent`) and executes `astream_events(..., config={"recursion_limit": 15}, version="v2")`, tracking input/output tokens and computing `estimate_cost_usd()`.
+
 ---
 
 ## Implemented Endpoints & MCP Tools
@@ -169,9 +196,10 @@ Backend/
 ## Verification Status
 
 Verified against live MongoDB Atlas **`twiggy_test`** (`Backend\.venv\Scripts\pytest.exe -v`):
-- **`17 passed in 78.95s`** across all 5 integration suites (plus **`4 passed in 40.22s`** standalone on `pytest -v tests/test_mcp_server.py`):
+- **`21 passed in 194.81s`** across all 6 integration suites (plus **`4 passed in 15.42s`** standalone on `pytest -v tests/test_genie_agent.py`):
   - `tests/test_eval_token_and_auth.py` (3 tests): eval token provisioning & normalization, signup/login/duplicate email/profile update, cross-user isolation across cart, `confirmation_id`, and orders.
   - `tests/test_catalog.py` (2 tests): city/cuisine/price/rating/ETA/`only_open` search filters & sorting, `R001` menu IDs (`D0001` etc.), ETA math, veg/Jain/allergen `is_safe_for_user` flags, and `404 NOT_FOUND`.
+  - `tests/test_genie_agent.py` (4 tests): `estimate_cost_usd` & multi-provider `get_chat_model` factory, `build_system_prompt` profile/memory/policy/defense injection, `tool_guard` merchant description sandboxing + same-turn/`> ₹2,000` `place_order` blocks, and 2-turn `stream_genie_turn` / `run_genie_turn` end-to-end execution over real `/mcp` Streamable HTTP.
   - `tests/test_guardrails.py` (5 tests): peanut `ALLERGEN_VIOLATION`, `jain`/`veg`/`eggetarian` `DIET_VIOLATION` matrix, closed restaurant `RESTAURANT_CLOSED`, single-restaurant `409 DIFFERENT_RESTAURANT` + `replace_cart=True`, and `> ₹2,000` `HIGH_VALUE_CONFIRMATION_REQUIRED` + `confirm_high_value=True`.
   - `tests/test_orders_and_confirmation.py` (3 tests): happy path (`preview -> place -> cart cleared -> track`), fake/reused/expired/tampered confirmation rejections, timestamp-driven simulator (`ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED`), and `PLACED` cancel vs `409 ORDER_CANNOT_BE_CANCELLED` in `PREPARING`.
   - `tests/test_mcp_server.py` (4 tests, real Streamable HTTP over in-process Uvicorn + `mcp.ClientSession` / `streamablehttp_client`):
@@ -283,4 +311,26 @@ curl.exe -i -X POST http://127.0.0.1:8880/mcp \
     }
   }
 }
+```
+
+### Verify Genie Agent 2-Turn Flow Live (`run_genie_turn` against running server)
+Ensure `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY`, and `MCP_SERVER_URL=http://127.0.0.1:8000/mcp` are set in `Backend/.env`, start the server on port `8000` (`uvicorn app.main:app --host 127.0.0.1 --port 8000`), and run:
+```powershell
+cd D:\projects\Twiggy\Backend
+.\.venv\Scripts\python.exe -c "import asyncio, httpx; from app.db.mongo import connect_db, close_db; from app.agent.genie import run_genie_turn
+async def main():
+    db = await connect_db()
+    try:
+        async with httpx.AsyncClient(base_url='http://127.0.0.1:8000') as http:
+            tok = (await http.post('/api/eval/token', json={'diet':'veg','allergens':['peanuts'],'city':'Bengaluru','budget':500})).json()['token']
+            user = (await http.get('/api/profile', headers={'Authorization': f'Bearer {tok}'})).json()
+        msgs = [{'role': 'user', 'content': 'find me a veg dish under ₹300'}]
+        t1 = await run_genie_turn(db, user, tok, msgs, session_state={})
+        print('TURN 1:', t1['assistant_text'], '\nMETRICS:', t1['metrics'])
+        msgs += [{'role': 'assistant', 'content': t1['assistant_text']}, {'role': 'user', 'content': 'yes'}]
+        t2 = await run_genie_turn(db, user, tok, msgs, session_state=t1['updated_session_state'])
+        print('TURN 2:', t2['assistant_text'], '\nMETRICS:', t2['metrics'])
+    finally:
+        await close_db()
+asyncio.run(main())"
 ```
