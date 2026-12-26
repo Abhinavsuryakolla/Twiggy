@@ -180,7 +180,7 @@ async def _load_guarded_mcp_tools(
         {
             "twiggy": {
                 "transport": "streamable_http",
-                "url": settings.MCP_SERVER_URL,
+                "url": settings.resolved_mcp_url,
                 "headers": {"Authorization": auth_header},
             }
         }

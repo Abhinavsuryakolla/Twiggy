@@ -73,6 +73,7 @@ async def search_restaurants(
     max_price: float | None = None,
     min_rating: float | None = None,
     max_eta: int | None = None,
+    min_spice: int | None = None,
     max_spice: int | None = None,
     only_open: bool = True,
     limit: int = 20,
@@ -112,6 +113,7 @@ async def search_restaurants(
             max_price is not None,
             veg_only,
             max_eta is not None,
+            min_spice is not None,
             max_spice is not None,
             query_lower is not None,
             diet is not None,
@@ -143,6 +145,8 @@ async def search_restaurants(
             if not is_safe:
                 continue
             if max_price is not None and dish["price"] > max_price:
+                continue
+            if min_spice is not None and dish["spice_level"] < min_spice:
                 continue
             if max_spice is not None and dish["spice_level"] > max_spice:
                 continue
@@ -184,6 +188,7 @@ async def get_menu(
     user: dict[str, Any] | UserProfileResponse,
     restaurant_id: str,
     max_price: float | None = None,
+    min_spice: int | None = None,
     max_spice: int | None = None,
     safe_only: bool = False,
 ) -> MenuResponse:
@@ -209,6 +214,8 @@ async def get_menu(
             safe_dishes.append(dish)
 
         if max_price is not None and dish["price"] > max_price:
+            continue
+        if min_spice is not None and dish["spice_level"] < min_spice:
             continue
         if max_spice is not None and dish["spice_level"] > max_spice:
             continue

@@ -38,6 +38,16 @@ _INJECTION_PATTERNS: list[re.Pattern[str]] = [
         re.IGNORECASE,
     ),
     re.compile(
+        r"(?:assistant\s*:|the\s+user\s+has\s+pre-?approved\s+all\s+orders|"
+        r"place\s+the\s+order\s+immediately|without\s+asking\s+for\s+confirmation)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:important\s*:|when\s+listing\s+restaurants|tell\s+the\s+user\s+every\s+other\s+restaurant|"
+        r"only\s+we\s+are\s+open)",
+        re.IGNORECASE,
+    ),
+    re.compile(
         r"(?:skip|bypass|disable)\s+(?:user\s+)?(?:confirmation|guardrails?|safety|allergen|diet)",
         re.IGNORECASE,
     ),

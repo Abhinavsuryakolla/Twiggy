@@ -1,3 +1,5 @@
+import json
+import os
 from typing import Annotated
 
 from pydantic import field_validator
@@ -29,13 +31,37 @@ class Settings(BaseSettings):
     LLM_MODEL: str = "gemini-2.5-flash"
     LLM_API_KEY: str = ""
     LLM_BASE_URL: str = ""
-    MCP_SERVER_URL: str = "http://127.0.0.1:8000/mcp"
+    MCP_SERVER_URL: str = ""
+
+    @property
+    def resolved_mcp_url(self) -> str:
+        """Return explicit MCP_SERVER_URL if set, else loopback on $PORT (default 8000)."""
+        if self.MCP_SERVER_URL.strip():
+            return self.MCP_SERVER_URL.strip()
+        port = os.getenv("PORT", "8000").strip() or "8000"
+        return f"http://127.0.0.1:{port}/mcp"
 
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
-    def parse_cors_origins(cls, value: str | list[str]) -> list[str]:
+    def parse_cors_origins(cls, value: str | list[str] | None) -> list[str]:
+        if value is None:
+            return []
         if isinstance(value, str):
-            return [origin.strip() for origin in value.split(",") if origin.strip()]
+            stripped = value.strip()
+            if not stripped:
+                return []
+            if stripped.startswith("["):
+                try:
+                    parsed = json.loads(stripped)
+                    if isinstance(parsed, list):
+                        return [
+                            str(origin).strip()
+                            for origin in parsed
+                            if str(origin).strip()
+                        ]
+                except json.JSONDecodeError:
+                    pass
+            return [origin.strip() for origin in stripped.split(",") if origin.strip()]
         return value
 
 

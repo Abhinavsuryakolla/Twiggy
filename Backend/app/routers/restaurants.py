@@ -25,6 +25,7 @@ async def search_restaurants(
     max_price: float | None = Query(default=None, gt=0),
     min_rating: float | None = Query(default=None, ge=0, le=5),
     max_eta: int | None = Query(default=None, gt=0),
+    min_spice: int | None = Query(default=None, ge=0, le=5),
     max_spice: int | None = Query(default=None, ge=0, le=5),
     only_open: bool = True,
     limit: int = Query(default=20, ge=1, le=100),
@@ -42,6 +43,7 @@ async def search_restaurants(
         max_price=max_price,
         min_rating=min_rating,
         max_eta=max_eta,
+        min_spice=min_spice,
         max_spice=max_spice,
         only_open=only_open,
         limit=limit,
@@ -52,6 +54,7 @@ async def search_restaurants(
 async def get_restaurant_menu(
     restaurant_id: str,
     max_price: float | None = Query(default=None, gt=0),
+    min_spice: int | None = Query(default=None, ge=0, le=5),
     max_spice: int | None = Query(default=None, ge=0, le=5),
     safe_only: bool = False,
     current_user: UserProfileResponse = Depends(get_current_user),
@@ -62,6 +65,7 @@ async def get_restaurant_menu(
         user=current_user,
         restaurant_id=restaurant_id,
         max_price=max_price,
+        min_spice=min_spice,
         max_spice=max_spice,
         safe_only=safe_only,
     )

@@ -53,6 +53,10 @@ def register_catalog_tools(mcp: FastMCP) -> None:
             int | None,
             Field(ge=1, description="Maximum estimated delivery ETA in minutes."),
         ] = None,
+        min_spice: Annotated[
+            int | None,
+            Field(ge=0, le=5, description="Minimum dish spice level (0 = mildest, 5 = spiciest; use 3 or 4 for 'spicy')."),
+        ] = None,
         max_spice: Annotated[
             int | None,
             Field(ge=0, le=5, description="Maximum dish spice level (0 = mildest, 5 = spiciest)."),
@@ -78,6 +82,7 @@ def register_catalog_tools(mcp: FastMCP) -> None:
             max_price=max_price,
             min_rating=min_rating,
             max_eta=max_eta,
+            min_spice=min_spice,
             max_spice=max_spice,
             only_open=only_open,
             limit=limit,
@@ -102,6 +107,10 @@ def register_catalog_tools(mcp: FastMCP) -> None:
             float | None,
             Field(gt=0, description="Optional maximum dish price filter in INR."),
         ] = None,
+        min_spice: Annotated[
+            int | None,
+            Field(ge=0, le=5, description="Optional minimum dish spice level (0-5)."),
+        ] = None,
         max_spice: Annotated[
             int | None,
             Field(ge=0, le=5, description="Optional maximum dish spice level (0-5)."),
@@ -118,6 +127,7 @@ def register_catalog_tools(mcp: FastMCP) -> None:
             user,
             restaurant_id=restaurant_id,
             max_price=max_price,
+            min_spice=min_spice,
             max_spice=max_spice,
             safe_only=safe_only,
         )

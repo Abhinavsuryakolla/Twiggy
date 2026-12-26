@@ -130,3 +130,22 @@ async def test_menu_ids_eta_and_safety_flags(
     missing = await client.get("/api/restaurants/R999/menu", headers=veg_peanut_headers)
     assert missing.status_code == 404
     assert missing.json()["error_code"] == "NOT_FOUND"
+
+    # min_spice filter returns only high-spice safe dishes matching max_price
+    spicy_menu = await client.get(
+        "/api/restaurants/R001/menu",
+        headers=veg_peanut_headers,
+        params={"min_spice": 4, "safe_only": True},
+    )
+    assert spicy_menu.status_code == 200
+    spicy_dishes = spicy_menu.json()["dishes"]
+    assert len(spicy_dishes) > 0
+    assert all(d["spice_level"] >= 4 and d["is_safe_for_user"] for d in spicy_dishes)
+
+    spicy_search = await client.get(
+        "/api/restaurants",
+        headers=veg_peanut_headers,
+        params={"min_spice": 3, "max_price": 270, "max_eta": 30},
+    )
+    assert spicy_search.status_code == 200
+    assert spicy_search.json()["total"] > 0

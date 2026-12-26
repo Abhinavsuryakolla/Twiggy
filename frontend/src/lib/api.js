@@ -1,7 +1,6 @@
-const RAW_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
+const API_BASE = import.meta.env.VITE_API_BASE_URL ?? ''
 
-export const API_BASE_URL = RAW_BASE_URL.replace(/\/+$/, '')
+export const API_BASE_URL = API_BASE.replace(/\/+$/, '')
 export const TOKEN_STORAGE_KEY = 'twiggy_genie_token'
 
 export class ApiError extends Error {
