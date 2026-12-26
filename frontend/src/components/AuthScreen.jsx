@@ -33,6 +33,7 @@ export default function AuthScreen() {
   const [signupEmail, setSignupEmail] = useState('')
   const [signupPassword, setSignupPassword] = useState('')
   const [city, setCity] = useState('Bengaluru')
+  const [address, setAddress] = useState('')
   const [diet, setDiet] = useState('veg')
   const [allergens, setAllergens] = useState(['peanut'])
   const [budget, setBudget] = useState('500')
@@ -76,6 +77,7 @@ export default function AuthScreen() {
         email: signupEmail.trim(),
         password: signupPassword,
         city,
+        address: address.trim(),
         diet,
         allergens,
         budget: numericBudget,
@@ -414,6 +416,23 @@ export default function AuthScreen() {
                         className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-orange-500 focus:ring-2 focus:ring-orange-500/20 focus:outline-none"
                       />
                     </div>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="signup-address"
+                      className="block text-xs font-semibold text-slate-700"
+                    >
+                      Delivery Address
+                    </label>
+                    <input
+                      id="signup-address"
+                      type="text"
+                      value={address}
+                      onChange={(e) => setAddress(e.target.value)}
+                      placeholder="12th Main, Indiranagar (optional)"
+                      className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-orange-500 focus:ring-2 focus:ring-orange-500/20 focus:outline-none"
+                    />
                   </div>
 
                   <div>

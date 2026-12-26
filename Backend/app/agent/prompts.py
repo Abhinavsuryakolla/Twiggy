@@ -41,6 +41,7 @@ def build_system_prompt(
     """Build Genie's system prompt with live user profile, order memory, policy, and injection defense."""
     name = _get_field(user, "name", "there") or "there"
     city = _get_field(user, "city", "Bengaluru") or "Bengaluru"
+    address = str(_get_field(user, "address", "") or "").strip()
     diet = _get_field(user, "diet", "nonveg") or "nonveg"
     allergens_raw = _get_field(user, "allergens", []) or []
     allergens = ", ".join(str(a) for a in allergens_raw) if allergens_raw else "none"
@@ -70,7 +71,7 @@ You MUST use only the connected MCP tools to search restaurants, inspect menus, 
 
 ## Authenticated User Profile (Always Enforce; Never Ask User to Repeat)
 - Name: {name}
-- City: {city}
+- City: {city}{f"\n- Address: {address}" if address else ""}
 - Diet: {diet}
 - Allergens to avoid: {allergens}
 - Typical budget: ₹{budget:.0f}

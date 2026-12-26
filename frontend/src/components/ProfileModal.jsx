@@ -13,6 +13,7 @@ export default function ProfileModal({ isOpen, onClose }) {
 
   const [name, setName] = useState('')
   const [city, setCity] = useState('Bengaluru')
+  const [address, setAddress] = useState('')
   const [diet, setDiet] = useState('veg')
   const [allergens, setAllergens] = useState([])
   const [budget, setBudget] = useState('500')
@@ -23,6 +24,7 @@ export default function ProfileModal({ isOpen, onClose }) {
     if (isOpen && user) {
       setName(user.name || '')
       setCity(CITIES.includes(user.city) ? user.city : 'Bengaluru')
+      setAddress(user.address || '')
       setDiet(user.diet || 'nonveg')
       setAllergens(
         Array.isArray(user.allergens)
@@ -71,6 +73,7 @@ export default function ProfileModal({ isOpen, onClose }) {
       await updateUserProfile({
         name: name.trim(),
         city,
+        address: address.trim(),
         diet,
         allergens,
         budget: numericBudget,
@@ -165,6 +168,23 @@ export default function ProfileModal({ isOpen, onClose }) {
                 ))}
               </select>
             </div>
+          </div>
+
+          <div>
+            <label
+              htmlFor="edit-address"
+              className="block text-xs font-semibold text-slate-700"
+            >
+              Delivery Address
+            </label>
+            <input
+              id="edit-address"
+              type="text"
+              value={address}
+              onChange={(e) => setAddress(e.target.value)}
+              placeholder="House / street / landmark"
+              className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-orange-500 focus:ring-2 focus:ring-orange-500/20 focus:outline-none"
+            />
           </div>
 
           <div>

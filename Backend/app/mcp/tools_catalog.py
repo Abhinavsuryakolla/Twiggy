@@ -6,6 +6,7 @@ from pydantic import Field
 from app.db.mongo import get_db
 from app.mcp.auth import get_current_mcp_user
 from app.mcp.errors import mcp_tool_errors
+from app.schemas.auth import DietType
 from app.schemas.catalog import MenuResponse, RestaurantSearchResponse
 from app.services import catalog_service
 
@@ -41,6 +42,10 @@ def register_catalog_tools(mcp: FastMCP) -> None:
             bool,
             Field(description="If true, only count/match strictly vegetarian ('veg') dishes."),
         ] = False,
+        diet: Annotated[
+            DietType | None,
+            Field(description="Optional diet filter ('veg', 'jain', 'eggetarian', 'nonveg'); user safety rules still apply."),
+        ] = None,
         max_price: Annotated[
             float | None,
             Field(gt=0, description="Maximum dish price in INR."),
@@ -79,6 +84,7 @@ def register_catalog_tools(mcp: FastMCP) -> None:
             cuisine=cuisine,
             query=query,
             veg_only=veg_only,
+            diet=diet,
             max_price=max_price,
             min_rating=min_rating,
             max_eta=max_eta,

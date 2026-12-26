@@ -170,6 +170,14 @@ async def test_mcp_full_ordering_happy_path(mcp_server_url: str) -> None:
             assert search_data["total"] >= 1
             assert search_data["restaurants"][0]["id"].startswith("R")
 
+            # 1b. search_restaurants supports optional diet='jain' & min_spice filters
+            jain_search = await session.call_tool(
+                "search_restaurants",
+                {"city": "Bengaluru", "diet": "jain", "min_spice": 3, "limit": 5},
+            )
+            assert jain_search.isError is False
+            assert _extract_payload(jain_search)["total"] >= 1
+
             # 2. get_menu on R001 (verify original R001/D0001 IDs)
             menu_res = await session.call_tool("get_menu", {"restaurant_id": "R001"})
             assert menu_res.isError is False

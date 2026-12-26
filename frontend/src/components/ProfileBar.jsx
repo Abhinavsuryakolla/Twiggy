@@ -55,9 +55,14 @@ export default function ProfileBar({ onEditProfile, onNewChat }) {
 
           {/* Live User Profile Pills */}
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700">
-              <MapPin className="h-3.5 w-3.5 text-orange-600" />
-              {user.city}
+            <span
+              title={user.address ? `${user.city} · ${user.address}` : user.city}
+              className="inline-flex max-w-[240px] items-center gap-1 truncate rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700"
+            >
+              <MapPin className="h-3.5 w-3.5 shrink-0 text-orange-600" />
+              <span className="truncate">
+                {user.address ? `${user.city} · ${user.address}` : user.city}
+              </span>
             </span>
 
             <span
