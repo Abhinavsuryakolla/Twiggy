@@ -3,6 +3,7 @@
 Full-stack guardrailed AI food-ordering platform built with **FastAPI + MongoDB Atlas + Streamable HTTP MCP + LangGraph** (`Backend/`) and **React + Vite + Tailwind CSS** (`frontend/`).
 
 ## Documentation
+- System architecture, phased design, data model, and walkthrough notes: [ARCHITECTURE.md](ARCHITECTURE.md)
 - Backend architecture, MCP server, LangGraph Genie agent, SSE streams, and pytest suites: [Backend/README.md](Backend/README.md)
 - Frontend auth shell, profile editor, API client, and responsive workspace: [frontend/README.md](frontend/README.md)
 
