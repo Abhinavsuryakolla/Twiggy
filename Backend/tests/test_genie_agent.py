@@ -127,6 +127,11 @@ def test_llm_cost_estimation_and_provider_factory(monkeypatch: pytest.MonkeyPatc
     or_model = get_chat_model()
     assert str(or_model.openai_api_base).startswith("https://openrouter.ai/api/v1")
 
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "nvidia")
+    monkeypatch.setattr(settings, "LLM_MODEL", "meta/llama-3.3-70b-instruct")
+    nvidia_model = get_chat_model()
+    assert str(nvidia_model.openai_api_base).startswith("https://integrate.api.nvidia.com/v1")
+
     monkeypatch.setattr(settings, "LLM_PROVIDER", "invalid_provider")
     with pytest.raises(ValueError, match="Unsupported LLM_PROVIDER"):
         get_chat_model()

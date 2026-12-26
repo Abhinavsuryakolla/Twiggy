@@ -23,6 +23,14 @@ MODEL_PRICING_PER_1M_USD: dict[str, tuple[float, float]] = {
 }
 
 
+_OPENAI_COMPATIBLE_BASE_URLS: dict[str, str | None] = {
+    "openai": None,
+    "groq": "https://api.groq.com/openai/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+    "nvidia": "https://integrate.api.nvidia.com/v1",
+}
+
+
 def _lookup_model_pricing(model_name: str) -> tuple[float, float]:
     normalized = (model_name or "").strip().lower()
     if normalized.startswith("models/"):
@@ -75,7 +83,8 @@ def get_chat_model(temperature: float = 0.2) -> BaseChatModel:
             streaming=True,
         )
 
-    if provider == "openai":
+    if provider in _OPENAI_COMPATIBLE_BASE_URLS:
+        resolved_base_url = base_url or _OPENAI_COMPATIBLE_BASE_URLS[provider]
         kwargs: dict[str, object] = {
             "model": model,
             "api_key": api_key,
@@ -83,31 +92,11 @@ def get_chat_model(temperature: float = 0.2) -> BaseChatModel:
             "streaming": True,
             "stream_usage": True,
         }
-        if base_url:
-            kwargs["base_url"] = base_url
+        if resolved_base_url:
+            kwargs["base_url"] = resolved_base_url
         return ChatOpenAI(**kwargs)
-
-    if provider == "groq":
-        return ChatOpenAI(
-            model=model,
-            api_key=api_key,
-            base_url=base_url or "https://api.groq.com/openai/v1",
-            temperature=temperature,
-            streaming=True,
-            stream_usage=True,
-        )
-
-    if provider == "openrouter":
-        return ChatOpenAI(
-            model=model,
-            api_key=api_key,
-            base_url=base_url or "https://openrouter.ai/api/v1",
-            temperature=temperature,
-            streaming=True,
-            stream_usage=True,
-        )
 
     raise ValueError(
         f"Unsupported LLM_PROVIDER '{provider}'. "
-        "Expected one of: gemini, openai, groq, openrouter."
+        "Expected one of: gemini, openai, groq, openrouter, nvidia."
     )

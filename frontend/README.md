@@ -39,7 +39,9 @@ frontend/
     │   └── sse.js                  # Reusable streamPostSSE() / streamGetSSE() fetch ReadableStream SSE parser
     └── components/
         ├── AuthScreen.jsx          # Instant Demo Profile buttons + Sign In / Create Account tabs
-        ├── ChatPanel.jsx           # Streaming Genie chat UI, starter prompts, quick confirm chips, & session switcher
+        ├── CartPanel.jsx           # Live cart, veg/egg/nonveg + Jain badges, qty controls, budget/high-value banners
+        ├── ChatPanel.jsx           # Streaming Genie chat UI, starter prompts, quick confirm chips, G3 status cards, history
+        ├── OrderTracker.jsx        # 5-step SSE order progress stepper, cancel control, & collapsible past orders
         ├── ProfileBar.jsx          # Sticky header with City, Diet, Allergen, Budget pills & New Chat/Edit/Logout
         ├── ProfileModal.jsx        # Editable dietary/city/allergen/budget modal wired to PATCH /api/profile
         └── ToolCallTrace.jsx       # Collapsible G1 tool-call trace cards with guardrail block highlighting
@@ -83,6 +85,18 @@ frontend/
 3. **Quick Confirmation & History:**
    - When the latest assistant turn ran `preview_order` without `place_order`, quick-reply chips (**"Yes, place order"** / **"Yes, confirm high-value order (> ₹2,000)"** + **"Edit cart"**) let users send an explicit confirmation turn in one click.
    - The **History** dropdown fetches `GET /api/chat/sessions` and hydrates prior messages + `toolCalls` via `GET /api/chat/sessions/{id}` or deletes sessions via `DELETE /api/chat/sessions/{id}`.
+
+### 5. Live Cart & Real-Time Order Status Tracker (`CartPanel.jsx`, `OrderTracker.jsx`)
+1. **Live Cart Sync (`CartPanel.jsx`):**
+   - Loads initial cart via `GET /api/cart` on mount and updates immediately on `cart_updated` SSE events from `ChatPanel`.
+   - Renders restaurant open/closed status, ETA, veg/egg/non-veg dots, Jain pills, interactive `-` / `+` quantity updates (`PATCH /api/cart/items/{dish_id}`), item removal (`DELETE`), Clear Cart, Subtotal / ₹30 Delivery Fee / Total, budget status, and the `> ₹2,000` high-value guardrail banner.
+   - **"Preview & Checkout in Chat"** queues `"Preview my cart so I can confirm and place the order"` into `<ChatPanel />` so checkout always goes through MCP preview + explicit user confirmation.
+2. **Real-Time Order Tracker (`OrderTracker.jsx`):**
+   - Loads orders via `GET /api/orders` on mount and switches to any newly placed order on `order_placed` SSE events.
+   - While an active order is non-terminal (not `DELIVERED` or `CANCELLED`), opens `streamGetSSE('/api/orders/{id}/stream', ...)` with `AbortController` cleanup, updating the 5-step progress stepper (`PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED`) with timestamps from `status_history`.
+   - Whenever the order transitions to a new stage, `onOrderStatusTransition` pushes an inline G3 live status pill directly into `<ChatPanel />`.
+   - Displays **Cancel Order** (`POST /api/orders/{id}/cancel`) only while `status` is `PLACED` or `ACCEPTED`, plus a collapsible **Past Orders** list below.
+   - Both `<CartPanel />` and `<OrderTracker />` stay mounted across right-sidebar tab switches so SSE order tracking continues uninterrupted while viewing the cart.
 
 ---
 

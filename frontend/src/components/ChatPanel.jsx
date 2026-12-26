@@ -8,6 +8,7 @@ import {
   History,
   Loader2,
   MessageSquarePlus,
+  PackageCheck,
   Pencil,
   Send,
   Sparkles,
@@ -111,6 +112,8 @@ export default function ChatPanel({
   onCartUpdated,
   onOrderPlaced,
   resetSignal = 0,
+  queuedPrompt = null,
+  latestOrderNotice = null,
 }) {
   const { user, token } = useAuth()
   const [sessionId, setSessionId] = useState(null)
@@ -127,6 +130,9 @@ export default function ChatPanel({
   const messagesEndRef = useRef(null)
   const textareaRef = useRef(null)
   const prevResetSignalRef = useRef(resetSignal)
+  const lastQueuedPromptIdRef = useRef(null)
+  const lastOrderNoticeIdRef = useRef(null)
+  const sendMessageRef = useRef(null)
 
   const starterPrompts = useMemo(() => buildStarterPrompts(user), [user])
 
@@ -371,6 +377,36 @@ export default function ChatPanel({
     loadSessions()
   }
 
+  sendMessageRef.current = sendMessage
+
+  useEffect(() => {
+    if (!queuedPrompt?.id || lastQueuedPromptIdRef.current === queuedPrompt.id) {
+      return
+    }
+    lastQueuedPromptIdRef.current = queuedPrompt.id
+    sendMessageRef.current?.(queuedPrompt.text)
+  }, [queuedPrompt])
+
+  useEffect(() => {
+    if (
+      !latestOrderNotice?.id ||
+      lastOrderNoticeIdRef.current === latestOrderNotice.id
+    ) {
+      return
+    }
+    lastOrderNoticeIdRef.current = latestOrderNotice.id
+    const ord = latestOrderNotice.order
+    if (!ord) return
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `status-${latestOrderNotice.id}`,
+        role: 'status',
+        order: ord,
+      },
+    ])
+  }, [latestOrderNotice])
+
   const handleKeyDown = (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
@@ -546,6 +582,36 @@ export default function ChatPanel({
             const isLatest = idx === messages.length - 1
             const quickConfirm = isLatest ? getQuickConfirmAction(msg) : null
             const metricsLabel = formatMetricsSummary(msg.metrics)
+
+            if (msg.role === 'status' && msg.order) {
+              const ord = msg.order
+              const prettyStatus = String(ord.status || '').replace(/_/g, ' ')
+              const isCancelled = ord.status === 'CANCELLED'
+              return (
+                <div key={msg.id} className="flex justify-center">
+                  <div
+                    className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-medium shadow-2xs ${
+                      isCancelled
+                        ? 'border-rose-200 bg-rose-50 text-rose-800'
+                        : 'border-emerald-200 bg-emerald-50/90 text-emerald-900'
+                    }`}
+                  >
+                    <PackageCheck
+                      className={`h-3.5 w-3.5 ${
+                        isCancelled ? 'text-rose-600' : 'text-emerald-600'
+                      }`}
+                    />
+                    <span>
+                      <strong>Live Order {ord.id}:</strong> {ord.restaurant_name}{' '}
+                      is now <strong>{prettyStatus}</strong>
+                      {ord.status !== 'DELIVERED' && !isCancelled
+                        ? ` (ETA ~${ord.estimated_eta_mins} mins)`
+                        : ''}
+                    </span>
+                  </div>
+                </div>
+              )
+            }
 
             if (isUser) {
               return (
