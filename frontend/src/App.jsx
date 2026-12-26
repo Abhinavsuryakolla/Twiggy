@@ -1,6 +1,5 @@
-import { useState } from 'react'
+import { useCallback, useState } from 'react'
 import {
-  Bot,
   Loader2,
   MessageSquare,
   PackageCheck,
@@ -8,16 +7,26 @@ import {
   Sparkles,
 } from 'lucide-react'
 import AuthScreen from './components/AuthScreen'
+import ChatPanel from './components/ChatPanel'
 import ProfileBar from './components/ProfileBar'
 import ProfileModal from './components/ProfileModal'
 import { useAuth } from './context/AuthContext'
-import { formatAllergenLabel, formatDietLabel } from './lib/constants'
 
 export default function App() {
-  const { user, initializing, isAuthenticated } = useAuth()
+  const { initializing, isAuthenticated } = useAuth()
   const [profileModalOpen, setProfileModalOpen] = useState(false)
   const [activeMobileTab, setActiveMobileTab] = useState('chat')
   const [chatSessionVersion, setChatSessionVersion] = useState(0)
+  const [liveCart, setLiveCart] = useState(null)
+  const [latestOrder, setLatestOrder] = useState(null)
+
+  const handleCartUpdated = useCallback((cart) => {
+    setLiveCart(cart || null)
+  }, [])
+
+  const handleOrderPlaced = useCallback((order) => {
+    setLatestOrder(order || null)
+  }, [])
 
   if (initializing) {
     return (
@@ -42,10 +51,7 @@ export default function App() {
     setActiveMobileTab('chat')
   }
 
-  const allergensText =
-    user?.allergens?.length > 0
-      ? user.allergens.map(formatAllergenLabel).join(', ')
-      : 'none'
+  const cartItemCount = liveCart?.item_count || 0
 
   return (
     <div className="flex min-h-screen flex-col bg-stone-50 text-slate-900">
@@ -80,58 +86,33 @@ export default function App() {
           >
             <ShoppingBag className="h-3.5 w-3.5 text-orange-600" />
             Cart &amp; Orders
+            {cartItemCount > 0 && (
+              <span className="rounded-full bg-orange-600 px-1.5 py-0.2 text-[10px] text-white">
+                {cartItemCount}
+              </span>
+            )}
           </button>
         </div>
       </div>
 
       {/* Responsive 2-Column Main Workspace (~68% Chat / ~32% Cart & Orders) */}
       <main className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-5 p-4 sm:p-6 lg:flex-row">
-        {/* Left / Center Slot (~68%): Genie Chat Panel */}
+        {/* Left / Center (~68%): Streaming Genie Chat Panel */}
         <section
-          key={chatSessionVersion}
-          className={`flex min-h-[540px] flex-col rounded-3xl border border-slate-200/90 bg-white shadow-sm lg:w-[68%] ${
+          className={`flex min-h-[580px] flex-col overflow-hidden rounded-3xl border border-slate-200/90 bg-white shadow-sm lg:h-[calc(100vh-7.5rem)] lg:w-[68%] ${
             activeMobileTab === 'chat' ? 'flex' : 'hidden lg:flex'
           }`}
         >
-          <div className="flex items-center justify-between border-b border-slate-100 px-5 py-3.5">
-            <div className="flex items-center gap-2.5">
-              <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-orange-50 text-orange-600">
-                <Bot className="h-4.5 w-4.5" />
-              </div>
-              <div>
-                <h2 className="text-sm font-bold text-slate-900">
-                  Genie AI Ordering Assistant
-                </h2>
-                <p className="text-[11px] text-slate-500">
-                  Connected via MCP · {user.city} · {formatDietLabel(user.diet)}
-                </p>
-              </div>
-            </div>
-            <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 ring-1 ring-emerald-200">
-              Guardrails Active
-            </span>
-          </div>
-
-          <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
-            <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-orange-100 to-amber-100 text-orange-600">
-              <Sparkles className="h-7 w-7" />
-            </div>
-            <h3 className="mt-4 text-base font-bold text-slate-900">
-              Genie Chat Panel Ready
-            </h3>
-            <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-600">
-              Session #{chatSessionVersion + 1} initialized for{' '}
-              <span className="font-semibold text-slate-800">{user.name}</span>{' '}
-              ({user.city}, {formatDietLabel(user.diet)}, blocked allergens:{' '}
-              {allergensText}, ₹{Number(user.budget).toFixed(0)} budget).
-              Streaming SSE chat UI will mount into this slot in the next phase.
-            </p>
-          </div>
+          <ChatPanel
+            onCartUpdated={handleCartUpdated}
+            onOrderPlaced={handleOrderPlaced}
+            resetSignal={chatSessionVersion}
+          />
         </section>
 
-        {/* Right Slot (~32%): Live Cart & Order Tracker Panel */}
+        {/* Right (~32%): Live Cart & Order Tracker Slot */}
         <aside
-          className={`flex min-h-[540px] flex-col rounded-3xl border border-slate-200/90 bg-white shadow-sm lg:w-[32%] ${
+          className={`flex min-h-[580px] flex-col rounded-3xl border border-slate-200/90 bg-white shadow-sm lg:h-[calc(100vh-7.5rem)] lg:w-[32%] ${
             activeMobileTab === 'cart' ? 'flex' : 'hidden lg:flex'
           }`}
         >
@@ -149,19 +130,66 @@ export default function App() {
                 </p>
               </div>
             </div>
+            {cartItemCount > 0 && (
+              <span className="rounded-full bg-orange-100 px-2.5 py-0.5 text-xs font-bold text-orange-800">
+                {cartItemCount} item{cartItemCount === 1 ? '' : 's'}
+              </span>
+            )}
           </div>
 
-          <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
-            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-100 text-slate-500">
-              <PackageCheck className="h-6 w-6" />
-            </div>
-            <h3 className="mt-3 text-sm font-bold text-slate-900">
-              Cart &amp; Order Tracker Slot
-            </h3>
-            <p className="mt-1 max-w-xs text-xs leading-relaxed text-slate-500">
-              Real-time cart items, quantity controls, and SSE delivery stage
-              tracking will mount into this sidebar in the next phase.
-            </p>
+          <div className="flex flex-1 flex-col justify-between overflow-y-auto p-5">
+            {liveCart && liveCart.items?.length > 0 ? (
+              <div className="space-y-3">
+                <div className="rounded-2xl border border-orange-100 bg-orange-50/50 p-3.5">
+                  <div className="text-xs font-bold text-slate-900">
+                    {liveCart.restaurant_name}
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-500">
+                    ETA ~{liveCart.estimated_eta_mins} mins · Total ₹
+                    {Number(liveCart.total).toFixed(2)}
+                  </div>
+                  <ul className="mt-2.5 space-y-1.5 border-t border-orange-100 pt-2 text-xs text-slate-700">
+                    {liveCart.items.map((item) => (
+                      <li
+                        key={item.dish_id}
+                        className="flex items-center justify-between gap-2"
+                      >
+                        <span className="truncate">
+                          {item.quantity}× {item.name}
+                        </span>
+                        <span className="shrink-0 font-semibold">
+                          ₹{Number(item.line_total).toFixed(0)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-1 flex-col items-center justify-center text-center">
+                <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-100 text-slate-500">
+                  <PackageCheck className="h-6 w-6" />
+                </div>
+                <h3 className="mt-3 text-sm font-bold text-slate-900">
+                  Cart &amp; Order Tracker Slot
+                </h3>
+                <p className="mt-1 max-w-xs text-xs leading-relaxed text-slate-500">
+                  Updates live via Genie&apos;s <code className="rounded bg-slate-100 px-1">cart_updated</code> and{' '}
+                  <code className="rounded bg-slate-100 px-1">order_placed</code> SSE events. Full interactive controls arrive in the next phase.
+                </p>
+              </div>
+            )}
+
+            {latestOrder && (
+              <div className="mt-4 rounded-2xl border border-emerald-200 bg-emerald-50/70 p-3.5 text-xs">
+                <div className="font-bold text-emerald-900">
+                  Order Placed: {latestOrder.id}
+                </div>
+                <div className="mt-0.5 text-emerald-800">
+                  {latestOrder.restaurant_name} · Status: {latestOrder.status}
+                </div>
+              </div>
+            )}
           </div>
         </aside>
       </main>
