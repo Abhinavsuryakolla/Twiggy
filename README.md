@@ -57,7 +57,7 @@ Or inspect interactively with `npx @modelcontextprotocol/inspector` using **Tran
 | **M3** Remote MCP Server | Implemented | Stateless Streamable HTTP at `POST /mcp`, per-request JWT auth + `ContextVar` isolation, typed Pydantic input/output schemas across 11 tools, SHA-256 `cart_hash` `confirmation_id` required for `place_order` |
 | **M4** Genie Web Agent | Implemented | LangGraph `StateGraph` (`agent <-> ToolNode`) over live `/mcp`, Ask-vs-Act 1-question clarification, multi-turn cart edits, mandatory `preview_order` before `place_order` |
 | **M5** Code-Level Guardrails | Implemented | Deterministic Python blocks for allergens, diet matrix, closed restaurants, single-restaurant cart rule, `> ₹2,000` second confirmation, same-turn `place_order` turn-gate, and merchant description sandboxing/redaction |
-| **M6** End-to-End Evals | Implemented | Reproducible script [Backend/scripts/run_evals.py](Backend/scripts/run_evals.py) executed across 25 intents (`88.0%` success, `0.0%` constraint violations) |
+| **M6** End-to-End Evals | Implemented | Reproducible script [Backend/scripts/run_evals.py](Backend/scripts/run_evals.py) executed across 25 intents (`92.0%` success, `0.0%` constraint violations) |
 | **G1** Streaming + Tool Trace | Implemented | `POST /api/chat` SSE streaming tokens + collapsible `<ToolCallTrace />` cards highlighting guardrail error codes |
 | **G2** Past-Order Memory | Implemented | Last 5 user orders loaded from MongoDB into Genie's prompt for `"my usual"` / repeat recommendations |
 | **G3** Live Order Stream in Chat | Implemented | `GET /api/orders/{order_id}/stream` SSE updates 5-step tracker and pushes inline status pills into chat |
@@ -129,11 +129,11 @@ Pass `--limit 40` to run all 40 sample intents, `--resume` to continue an interr
 | --- | --- | --- |
 | Provider / Model | `nvidia` / `nvidia/nemotron-3.5-lightning-30b-a3b` | via NVIDIA NIM (`https://integrate.api.nvidia.com/v1`) |
 | Intents Evaluated | `25` (`#01`–`#25` from `intents.json`) | Multi-turn confirmation verified with `--verify-confirm` |
-| Task Success Rate | **`88.0%` (`22 / 25`)** | 3 misses (`#02`, `#15`, `#22`) listed safe dishes instead of calling `add_to_cart` + `preview_order` |
+| Task Success Rate | **`92.0%` (`23 / 25`)** | 2 misses: `#02` re-ran `preview_order` on Turn 2 (safely blocked by same-turn guard); `#15` asks for Delhi biryani (`0` biryani dishes in Delhi) |
 | Constraint Violations | **`0.0%` (`0 / 25`)** | Zero diet, allergen, budget, premature-order, or injection failures |
-| Avg Tool Calls / Intent | **`4.04`** | Across Turn 1 + Turn 2 confirmation checks |
-| Avg / Median Latency | **`43,836 ms` / `43,499 ms`** | End-to-end wall latency including multi-turn LLM + `/mcp` calls |
-| Token Usage | `713,733` input / `37,754` output | Total across all 25 intents |
+| Avg Tool Calls / Intent | **`4.48`** | Across Turn 1 + Turn 2 confirmation checks |
+| Avg / Median Latency | **`32,466 ms` / `30,862 ms`** | End-to-end wall latency including multi-turn LLM + `/mcp` calls |
+| Token Usage | `842,724` input / `45,077` output | Total across all 25 intents |
 | Total / Avg Cost (USD) | **`$0.000000`** | Run on NVIDIA NIM free developer tier (`$0.00` billed) |
 
 ### Observed Eval Failure & What Changed
@@ -149,5 +149,5 @@ Pass `--limit 40` to run all 40 sample intents, `--resume` to continue an interr
 ## AI Usage Log
 - **Runtime Agent LLM**: `nvidia/nemotron-3.5-lightning-30b-a3b` via NVIDIA NIM (`ChatOpenAI` with tool calling and SSE token streaming; also tested/supported with OpenRouter, Gemini, Groq, and OpenAI in [Backend/app/agent/llm.py](Backend/app/agent/llm.py)).
 - **Orchestration & Protocol**: LangGraph (`StateGraph` + `ToolNode`) connected to `POST /mcp` over Streamable HTTP via `langchain-mcp-adapters` (`MultiServerMCPClient`).
-- **Evaluation Runs**: 6-intent pilot initially surfaced OpenRouter `:free` `429` daily rate limits and the Intent `#01` `min_spice` loop; full 25-intent M6 run (`eval_results.json`) completed on NVIDIA NIM (`713,733` input / `37,754` output tokens, `$0.00` free developer tier).
+- **Evaluation Runs**: 6-intent pilot initially surfaced OpenRouter `:free` `429` daily rate limits and the Intent `#01` `min_spice` loop; full 25-intent M6 re-run (`eval_results.json`) achieved `92.0%` (`23/25`) task success and `0.0%` constraint violations on NVIDIA NIM (`842,724` input / `45,077` output tokens, `$0.00` free developer tier).
 - **Development Assistance**: AI coding assistants were used during implementation, test authoring (`25` pytest suites), M6 evaluation scripting, and documentation review; all guardrail rules, schemas, API contracts, and live deployment checks were verified directly in code and tests.
