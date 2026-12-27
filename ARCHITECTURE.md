@@ -168,6 +168,18 @@ sequenceDiagram
 
 ---
 
+## Key Architectural Trade-offs
+
+| Decision | Choice Made | Trade-off & Rationale |
+| --- | --- | --- |
+| **MCP Transport** | Stateless Streamable HTTP (`stateless_http=True`, `json_response=True`) | Eliminates sticky in-memory session state across container restarts and simplifies Bearer auth per request (`ContextVar`), at the cost of a lightweight MCP initialization handshake per tool batch |
+| **Order Simulator** | Timestamp-driven lazy sync (`placed_at` vs `SIMULATOR_STAGES`) | Crash-proof and horizontally scalable without background `asyncio.sleep()` loops or Celery/Redis workers; status updates compute deterministically on every `track_order` or 2s SSE poll |
+| **Safety Enforcement** | Dual code-level layers (`guardrails.py` + `tool_guard.py`) | Adds strict Python validation before `/mcp` and inside services instead of relying on prompt engineering—prevents prompt injections (`R007`–`R118`) or LLM hallucinations from bypassing diet, allergen, confirmation, or `> ₹2,000` rules |
+| **Deployment Topology** | Single-container Docker (`Dockerfile` serving React `dist/` + FastAPI + `/mcp`) | Keeps Web UI, `/api/*`, SSE streams, and `/mcp` on one origin with zero CORS friction and `127.0.0.1:$PORT/mcp` loopback speed, avoiding serverless SSE/timeout limits |
+| **Geo & Distance ETA** | Pure-Python Haversine from `lat`/`lng` (city-center fallback) | Zero external map API dependency or rate limits, keeping ETA math (`prep + ceil((km / 20) * 60) + 5`) 100% deterministic for evals, at the trade-off of not geocoding free-text street addresses |
+
+---
+
 ## Walkthrough Design Notes
 
 ### 1. Why `confirmation_id` and Safety Gates Live in Code (Not Prompts)
